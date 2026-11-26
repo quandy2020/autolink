@@ -157,8 +157,7 @@ bool RecordReader::ReadNextChunk(uint64_t begin_time, uint64_t end_time) {
                 }
 
                 chunk_.reset(new ChunkBody());
-                if (!file_reader_->ReadSection<ChunkBody>(section.size,
-                                                          chunk_.get())) {
+                if (!file_reader_->ReadChunkBody(section.size, chunk_.get())) {
                     AERROR << "Failed to read chunk body section.";
                     return false;
                 }

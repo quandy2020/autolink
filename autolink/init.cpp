@@ -17,13 +17,17 @@
 #include "autolink/init.hpp"
 
 #include <libgen.h>
+#include <pwd.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
+#include <filesystem>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 #include "autolink/binary.hpp"
@@ -65,6 +69,22 @@ void InitLogger(const char* binary_name) {
         ::autolink::binary::SetName(binary_name);
     }
 
+    if (async_logger != nullptr) {
+        return;
+    }
+    if (FLAGS_log_dir.empty()) {
+        const char* home = std::getenv("HOME");
+        if (home == nullptr || home[0] == '\0') {
+            const auto* user = getpwuid(getuid());
+            home = user != nullptr ? user->pw_dir : nullptr;
+        }
+        if (home == nullptr || home[0] == '\0') {
+            throw std::runtime_error("Cannot resolve home directory for Autonomy logs");
+        }
+        FLAGS_log_dir = (std::filesystem::path(home) / ".autonomy/log").string();
+    }
+    std::filesystem::create_directories(FLAGS_log_dir);
+
     // Init glog once; callers must use InitLogging / Init — never InitGoogleLogging.
     if (!google::IsGoogleLoggingInitialized()) {
         google::InitGoogleLogging(binary_name);
@@ -74,9 +94,6 @@ void InitLogger(const char* binary_name) {
     }
 
     // Init async logger for all severities so WARN/ERROR/FATAL also fan out.
-    if (async_logger != nullptr) {
-        return;
-    }
     async_logger = new ::autolink::logger::AsyncLogger(
         google::base::GetLogger(google::INFO));
     for (int severity = google::GLOG_INFO; severity <= google::GLOG_FATAL;

@@ -171,6 +171,15 @@ bool RecordWriter::SetSizeOfFileSegmentation(uint64_t size_kilobytes) {
     return true;
 }
 
+bool RecordWriter::SetCompression(proto::CompressType type) {
+    if (is_opened_) {
+        AWARN << "Please call this interface before opening file.";
+        return false;
+    }
+    header_.set_compress(type);
+    return true;
+}
+
 bool RecordWriter::SetIntervalOfFileSegmentation(uint64_t time_sec) {
     if (is_opened_) {
         AWARN << "Please call this interface before opening file.";

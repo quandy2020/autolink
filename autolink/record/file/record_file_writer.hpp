@@ -92,6 +92,7 @@ private:
                     const proto::ChunkBody& chunk_body);
     template <typename T>
     bool WriteSection(const T& message);
+    bool WriteRawSection(proto::SectionType type, const std::string& payload);
     bool WriteIndex();
     void Flush();
     std::atomic_bool is_writing_;

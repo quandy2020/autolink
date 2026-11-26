@@ -44,10 +44,8 @@ public:
         return managed_shm_size_;
     }
 
-    /** Largest ceiling tier; messages above this cannot grow the segment. */
-    static uint64_t MaxCeilingMessageSize() {
-        return MESSAGE_SIZE_MORE;
-    }
+    /** Largest per-message ceiling: env AUTOLINK_SHM_MAX_MSG_SIZE, else 64 MiB. */
+    static uint64_t MaxCeilingMessageSize();
 
     // For arena msg
     static const uint32_t ARENA_BLOCK_NUM;

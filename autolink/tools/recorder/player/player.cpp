@@ -120,12 +120,17 @@ bool Player::ThreadFunc_Play_Nohup() {
         producer_->WriteRecordProgress(progress_time_s, total_progress_time_s);
 
         if (producer_->is_stopped() && task_buffer_->Empty()) {
-            consumer_->Stop();
             break;
         }
         std::this_thread::sleep_for(
             std::chrono::milliseconds(kSleepIntervalMiliSec));
     }
+    // Do not call Player::Stop() here: this runs on nohup_play_th_ and Stop()
+    // would join that same thread. Only stop producer/consumer; the outer
+    // Stop()/destructor joins nohup_play_th_.
+    producer_->Stop();
+    consumer_->Stop();
+    is_stopped_.store(true);
     return true;
 }
 
@@ -250,7 +255,6 @@ bool Player::Start() {
         std::cout.flush();
 
         if (producer_->is_stopped() && task_buffer_->Empty()) {
-            consumer_->Stop();
             break;
         }
         std::this_thread::sleep_for(
@@ -259,6 +263,9 @@ bool Player::Start() {
 
     std::cout << "\nplay finished." << std::endl;
     std::cout.flags(before);
+    // Join producer / consumer / term threads before Start() returns so
+    // ~Player does not race a still-joinable produce_th_ or term_thread_.
+    Stop();
     return true;
 }
 

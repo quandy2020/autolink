@@ -72,6 +72,22 @@ target_include_directories(nlohmann_json INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/json/single_include")
 add_library(nlohmann_json::nlohmann_json ALIAS nlohmann_json)
 
+# Embedded HTTP/WebSocket (git submodule → thirdparty/civetweb). WebSocket only, no SSL.
+add_library(civetweb STATIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/civetweb/src/civetweb.c")
+target_include_directories(civetweb PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/civetweb/include")
+target_compile_definitions(civetweb PUBLIC
+  USE_WEBSOCKET
+  NO_SSL
+  NO_CGI
+  NO_CACHING)
+find_package(Threads REQUIRED)
+target_link_libraries(civetweb PUBLIC Threads::Threads)
+if(UNIX AND NOT APPLE)
+  target_link_libraries(civetweb PUBLIC dl)
+endif()
+
 add_subdirectory(autolink)
 set(_optional "")
 if(AUTOLINK_BUILD_PYTHON)

@@ -207,7 +207,8 @@ auto Node::CreateReader(const proto::RoleAttributes& role_attr,
     if (readers_.find(role_attr.channel_name()) != readers_.end()) {
         AWARN
             << "Failed to create reader: reader with the same channel already "
-               "exists.";
+               "exists: "
+            << role_attr.channel_name();
         return nullptr;
     }
     auto reader = node_channel_impl_->template CreateReader<MessageT>(
@@ -226,7 +227,8 @@ auto Node::CreateReader(const ReaderConfig& config,
     if (readers_.find(config.channel_name) != readers_.end()) {
         AWARN
             << "Failed to create reader: reader with the same channel already "
-               "exists.";
+               "exists: "
+            << config.channel_name;
         return nullptr;
     }
     auto reader = node_channel_impl_->template CreateReader<MessageT>(
@@ -245,7 +247,8 @@ auto Node::CreateReader(const std::string& channel_name,
     if (readers_.find(channel_name) != readers_.end()) {
         AWARN
             << "Failed to create reader: reader with the same channel already "
-               "exists.";
+               "exists: "
+            << channel_name;
         return nullptr;
     }
     auto reader = node_channel_impl_->template CreateReader<MessageT>(

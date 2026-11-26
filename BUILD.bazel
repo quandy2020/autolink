@@ -149,6 +149,27 @@ cc_library(
     includes = ["thirdparty/json/single_include"],
 )
 
+# Embedded HTTP/WebSocket (git submodule → thirdparty/civetweb).
+cc_library(
+    name = "civetweb",
+    srcs = ["thirdparty/civetweb/src/civetweb.c"],
+    hdrs = [
+        "thirdparty/civetweb/include/civetweb.h",
+        "thirdparty/civetweb/include/CivetServer.h",
+    ],
+    includes = ["thirdparty/civetweb/include"],
+    defines = [
+        "USE_WEBSOCKET",
+        "NO_SSL",
+        "NO_CGI",
+        "NO_CACHING",
+    ],
+    linkopts = select({
+        "@platforms//os:linux": ["-ldl", "-lpthread"],
+        "//conditions:default": [],
+    }),
+)
+
 # ---------------------------------------------------------------------------
 # Recorder player  (used by Autoviz playback; not part of core :autolink)
 # ---------------------------------------------------------------------------
@@ -158,6 +179,25 @@ cc_library(
     srcs = glob(["autolink/tools/recorder/player/*.cpp"]),
     hdrs = glob(["autolink/tools/recorder/player/*.hpp"]),
     deps = [":autolink"],
+)
+
+# Foxglove WebSocket bridge (civetweb + topology RawMessage readers).
+cc_library(
+    name = "foxglove_bridge",
+    srcs = glob(
+        ["autolink/tools/bridge/*.cpp"],
+        exclude = ["autolink/tools/bridge/bridge_main.cpp"],
+    ) + [
+        "autolink/tools/cli/proto_json.cpp",
+    ],
+    hdrs = glob(["autolink/tools/bridge/*.hpp"]) + [
+        "autolink/tools/cli/proto_json.hpp",
+    ],
+    deps = [
+        ":autolink",
+        ":civetweb",
+        ":nlohmann_json",
+    ],
 )
 
 # ---------------------------------------------------------------------------
@@ -186,13 +226,29 @@ cc_binary(
             "autolink/tools/recorder/**/*.hpp",
             "autolink/tools/monitor/**/*.cpp",
             "autolink/tools/monitor/**/*.hpp",
+            "autolink/tools/bridge/**/*.cpp",
+            "autolink/tools/bridge/**/*.hpp",
         ],
-        exclude = ["**/main.cpp"],
+        exclude = [
+            "**/main.cpp",
+            "**/bridge_main.cpp",
+        ],
     ),
     deps = [
         ":autolink",
+        ":civetweb",
         ":cli11",
+        ":nlohmann_json",
         ":pugixml",
         "//tools/bazel:curses",
+    ],
+)
+
+cc_binary(
+    name = "autolink_bridge",
+    srcs = ["autolink/tools/bridge/bridge_main.cpp"],
+    deps = [
+        ":cli11",
+        ":foxglove_bridge",
     ],
 )

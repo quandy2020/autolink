@@ -16,10 +16,39 @@
 
 #include "autolink/transport/shm/shm_conf.hpp"
 
+#include <algorithm>
+#include <cstdlib>
+
 #include "autolink/common/log.hpp"
 
 namespace autolink {
 namespace transport {
+namespace {
+
+uint64_t ParseByteSize(const char* text) {
+    if (text == nullptr || *text == '\0') {
+        return 0;
+    }
+    char* end = nullptr;
+    const double value = std::strtod(text, &end);
+    if (end == text || value <= 0.0) {
+        return 0;
+    }
+    while (*end == ' ') {
+        ++end;
+    }
+    uint64_t mul = 1;
+    if (*end == 'k' || *end == 'K') {
+        mul = 1024ull;
+    } else if (*end == 'm' || *end == 'M') {
+        mul = 1024ull * 1024ull;
+    } else if (*end == 'g' || *end == 'G') {
+        mul = 1024ull * 1024ull * 1024ull;
+    }
+    return static_cast<uint64_t>(value * static_cast<double>(mul));
+}
+
+}  // namespace
 
 ShmConf::ShmConf() {
     Update(MESSAGE_SIZE_16K);
@@ -63,10 +92,19 @@ const uint64_t ShmConf::MESSAGE_SIZE_8M = 1024 * 1024 * 8;
 const uint32_t ShmConf::BLOCK_NUM_16M = 16;
 const uint64_t ShmConf::MESSAGE_SIZE_16M = 1024 * 1024 * 16;
 
-// Was 8: Autoviz holding a few read locks starved Argus writers on large
-// PointCloud2 channels (no /argus/cloud_map|/trajectory for subscribers).
-const uint32_t ShmConf::BLOCK_NUM_MORE = 32;
-const uint64_t ShmConf::MESSAGE_SIZE_MORE = 1024 * 1024 * 32;
+// OccupancyGrid for museum SLAM is ~50 MiB. 8 blocks × 64 MiB ≈ 512 MiB/channel.
+const uint32_t ShmConf::BLOCK_NUM_MORE = 8;
+const uint64_t ShmConf::MESSAGE_SIZE_MORE = 1024ull * 1024ull * 64ull;
+
+uint64_t ShmConf::MaxCeilingMessageSize() {
+    if (const char* env = std::getenv("AUTOLINK_SHM_MAX_MSG_SIZE")) {
+        const uint64_t from_env = ParseByteSize(env);
+        if (from_env >= MESSAGE_SIZE_16M) {
+            return from_env;
+        }
+    }
+    return MESSAGE_SIZE_MORE;
+}
 
 uint64_t ShmConf::GetCeilingMessageSize(const uint64_t& real_msg_size) {
     uint64_t ceiling_msg_size = MESSAGE_SIZE_16K;
@@ -81,7 +119,7 @@ uint64_t ShmConf::GetCeilingMessageSize(const uint64_t& real_msg_size) {
     } else if (real_msg_size <= MESSAGE_SIZE_16M) {
         ceiling_msg_size = MESSAGE_SIZE_16M;
     } else {
-        ceiling_msg_size = MESSAGE_SIZE_MORE;
+        ceiling_msg_size = MaxCeilingMessageSize();
     }
     return ceiling_msg_size;
 }
@@ -112,7 +150,18 @@ uint32_t ShmConf::GetBlockNum(const uint64_t& ceiling_msg_size) {
             num = BLOCK_NUM_MORE;
             break;
         default:
-            AERROR << "unknown ceiling_msg_size[" << ceiling_msg_size << "]";
+            if (ceiling_msg_size > MESSAGE_SIZE_16M) {
+                // Keep ~1 GiB of block buffers so a 64 MiB occupancy channel
+                // does not allocate 32 × 64 MiB.
+                constexpr uint64_t kBudget = 1024ull * 1024ull * 1024ull;
+                const uint64_t buf = ceiling_msg_size + MESSAGE_INFO_SIZE;
+                num = static_cast<uint32_t>(
+                    std::max<uint64_t>(4, std::min<uint64_t>(
+                                             BLOCK_NUM_MORE, kBudget / buf)));
+            } else {
+                AERROR << "unknown ceiling_msg_size[" << ceiling_msg_size
+                       << "]";
+            }
             break;
     }
     return num;

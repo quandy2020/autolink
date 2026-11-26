@@ -36,6 +36,9 @@ message ShmConf {
   string shm_type = 2;
   ShmMulticastLocator shm_locator = 3;
   ArenaShmConf arena_shm_conf = 4;
+  // Do not add max_msg_size here: older libautolink rejects it while parsing
+  // autolink.pb.conf and localization cannot start. Per-message ceiling is
+  // ShmConf::MaxCeilingMessageSize() / AUTOLINK_SHM_MAX_MSG_SIZE.
 }
 
 message RtpsParticipantAttr {

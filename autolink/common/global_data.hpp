@@ -79,6 +79,14 @@ public:
     static uint64_t RegisterNode(const std::string& node_name);
     static std::string GetNodeById(uint64_t id);
 
+    /** ROS-style topic name: empty unchanged, otherwise a leading '/'. */
+    static std::string CanonicalChannelName(const std::string& channel) {
+        if (channel.empty() || channel.front() == '/') {
+            return channel;
+        }
+        return "/" + channel;
+    }
+
     static uint64_t RegisterChannel(const std::string& channel);
     static std::string GetChannelById(uint64_t id);
 

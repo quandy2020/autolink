@@ -15,3 +15,7 @@
 	path = thirdparty/json
 	url = https://github.com/nlohmann/json.git
 	branch = develop
+[submodule "thirdparty/civetweb"]
+	path = thirdparty/civetweb
+	url = https://github.com/civetweb/civetweb.git
+

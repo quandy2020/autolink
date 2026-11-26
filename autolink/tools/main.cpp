@@ -17,6 +17,7 @@
 #include <CLI/CLI.hpp>
 
 #include "autolink/tools/cli/cmd_action.hpp"
+#include "autolink/tools/cli/cmd_bridge.hpp"
 #include "autolink/tools/cli/cmd_channel.hpp"
 #include "autolink/tools/cli/cmd_completion.hpp"
 #include "autolink/tools/cli/cmd_doctor.hpp"
@@ -41,6 +42,7 @@ int main(int argc, char** argv) {
     autolink::tools::SetupAction(app);
     autolink::tools::SetupParam(app);
     autolink::tools::SetupRecorder(app);
+    autolink::tools::SetupBridge(app);
     autolink::tools::SetupLaunch(app);
     autolink::tools::SetupMonitor(app);
     autolink::tools::SetupDoctor(app);

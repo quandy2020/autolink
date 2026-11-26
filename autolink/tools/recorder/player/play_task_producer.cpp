@@ -95,10 +95,9 @@ void PlayTaskProducer::Start() {
 }
 
 void PlayTaskProducer::Stop() {
-    // Same polarity as PlayTaskConsumer::Stop (exchange returns previous value).
-    if (is_stopped_.exchange(true)) {
-        return;
-    }
+    // ThreadFunc may set is_stopped_ itself when the record ends; still must
+    // join, otherwise destroying a joinable std::thread calls std::terminate.
+    is_stopped_.store(true);
     if (produce_th_ != nullptr && produce_th_->joinable()) {
         produce_th_->join();
         produce_th_ = nullptr;

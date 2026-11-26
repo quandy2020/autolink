@@ -23,7 +23,8 @@
 
 namespace autolink {
 
-/** glog + AsyncLogger only (no scheduler / topology). Idempotent. */
+/** Idempotent glog + AsyncLogger only (no scheduler / topology).
+ * Default files: $HOME/.autonomy/log; honors GLOG_log_dir. */
 void InitLogging(const char* binary_name);
 
 bool Init(const char* binary_name, const std::string& dag_info = "");

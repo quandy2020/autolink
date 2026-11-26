@@ -99,6 +99,11 @@ else()
   target_include_directories(autolink PUBLIC ${GLOG_INCLUDE_DIRS})
 endif()
 target_link_libraries(autolink PUBLIC atomic dl)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(LIBLZ4 REQUIRED liblz4)
+find_package(BZip2 REQUIRED)
+target_include_directories(autolink PRIVATE ${LIBLZ4_INCLUDE_DIRS})
+target_link_libraries(autolink PRIVATE ${LIBLZ4_LIBRARIES} BZip2::BZip2)
 autolink_apply_fastdds(autolink)
 
 autocmake_binary(autolink_mainboard

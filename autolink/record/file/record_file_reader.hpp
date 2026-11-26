@@ -51,6 +51,7 @@ public:
     bool SkipSection(int64_t size);
     template <typename T>
     bool ReadSection(int64_t size, T* message);
+    bool ReadChunkBody(int64_t size, proto::ChunkBody* body);
     bool ReadIndex();
     bool EndOfFile() {
         return end_of_file_;

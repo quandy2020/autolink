@@ -16,9 +16,11 @@
 
 #include "autolink/record/file/record_file_writer.hpp"
 
+#include <cstring>
 #include <fcntl.h>
 
 #include "autolink/common/file.hpp"
+#include "autolink/record/file/chunk_codec.hpp"
 #include "autolink/time/time.hpp"
 
 namespace autolink {
@@ -188,7 +190,17 @@ bool RecordFileWriter::WriteChunk(const ChunkHeader& chunk_header,
     single_index->set_allocated_chunk_header_cache(chunk_header_cache);
 
     pos = CurrentPosition();
-    if (!WriteSection<ChunkBody>(chunk_body)) {
+    std::string raw_body;
+    if (!chunk_body.SerializeToString(&raw_body)) {
+        AERROR << "Serialize chunk body fail";
+        return false;
+    }
+    std::string payload;
+    if (!CompressChunkBody(header_.compress(), raw_body, &payload)) {
+        AERROR << "Compress chunk body fail";
+        return false;
+    }
+    if (!WriteRawSection(SectionType::SECTION_CHUNK_BODY, payload)) {
         AERROR << "Write chunk body fail";
         return false;
     }
@@ -257,6 +269,33 @@ void RecordFileWriter::Flush() {
         in_writing_ = false;
         chunk_flush_->clear();
     }
+}
+
+bool RecordFileWriter::WriteRawSection(proto::SectionType type,
+                                       const std::string& payload) {
+    Section section;
+    memset(&section, 0, sizeof(section));
+    section = {type, static_cast<int64_t>(payload.size())};
+    ssize_t count = write(fd_, &section, sizeof(section));
+    if (count < 0) {
+        AERROR << "Write fd failed, fd: " << fd_ << ", errno: " << errno;
+        return false;
+    }
+    if (count != sizeof(section)) {
+        AERROR << "Write fd failed, fd: " << fd_
+               << ", expect count: " << sizeof(section)
+               << ", actual count: " << count;
+        return false;
+    }
+    if (!payload.empty()) {
+        count = write(fd_, payload.data(), payload.size());
+        if (count < 0 || static_cast<size_t>(count) != payload.size()) {
+            AERROR << "Write section payload failed, fd: " << fd_;
+            return false;
+        }
+    }
+    header_.set_size(CurrentPosition());
+    return true;
 }
 
 uint64_t RecordFileWriter::GetMessageNumber(

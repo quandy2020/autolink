@@ -8,6 +8,7 @@
 2. [术语](guide/terms.md) — Node / Channel / HYBRID 等  
 3. [C++ API](api/cpp.md) / [Python API](api/python.md) — 可复制接口写法  
 4. [CLI](tools/cli.md) — `autolink` 全部子命令  
+5. [Foxglove Bridge](tools/bridge.md) — Studio WebSocket 可视化  
 
 专题：[POD 消息](guide/pod_message.md) · [调度器](guide/scheduler.md) · [FAQ](faq.md)
 

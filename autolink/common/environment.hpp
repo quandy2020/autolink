@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 
 #include "autolink/conf/conf.hpp"
@@ -37,15 +38,28 @@ inline std::string GetEnv(const std::string& var_name,
     return std::string(var);
 }
 
-/**
- * @brief Install / distribution root (AUTOLINK_DISTRIBUTION_HOME if set).
- */
+/** Install prefix beside the running binary, or empty for source-tree builds. */
+inline std::string InstalledPrefix() {
+    std::error_code error;
+    const auto executable = std::filesystem::read_symlink("/proc/self/exe", error);
+    if (!error) {
+        const auto prefix = executable.parent_path().parent_path();
+        if (std::filesystem::is_regular_file(
+                prefix / "share/autolink/conf/autolink.pb.conf", error)) {
+            return prefix.string();
+        }
+    }
+    return "";
+}
+
+/** Install / distribution root (AUTOLINK_DISTRIBUTION_HOME if set). */
 inline std::string DistributionHome() {
     const std::string from_env = GetEnv("AUTOLINK_DISTRIBUTION_HOME");
     if (!from_env.empty()) {
         return from_env;
     }
-    return conf::kDefaultDistributionHome;
+    const auto installed = InstalledPrefix();
+    return installed.empty() ? conf::kDefaultDistributionHome : installed;
 }
 
 /**
@@ -57,17 +71,26 @@ inline std::string DefaultPluginIndexPath() {
     if (!from_env.empty()) {
         return from_env;
     }
-    return conf::kDefaultPluginIndexDir;
+    const auto prefix = GetEnv("AUTOLINK_DISTRIBUTION_HOME", InstalledPrefix());
+    return prefix.empty() ? conf::kDefaultPluginIndexDir : prefix + "/share/autolink_plugin_index";
 }
 
 /**
  * @brief Autolink configuration root (directory containing conf/).
- * Uses AUTOLINK_PATH when set; otherwise derives from kDefaultConfDir.
+ * Uses AUTOLINK_PATH, then the executable's install tree, then the configured root.
  */
 inline std::string WorkRoot() {
     const std::string from_env = GetEnv("AUTOLINK_PATH");
     if (!from_env.empty()) {
         return from_env;
+    }
+
+    const auto prefix = GetEnv("AUTOLINK_DISTRIBUTION_HOME", InstalledPrefix());
+    const auto installed = prefix + "/share/autolink";
+    std::error_code error;
+    if (!prefix.empty() &&
+        std::filesystem::is_regular_file(installed + "/conf/autolink.pb.conf", error)) {
+        return installed;
     }
 
     std::string conf_dir = conf::kDefaultConfDir;

@@ -17,6 +17,7 @@
 #include "autolink/record/file/record_file_reader.hpp"
 
 #include "autolink/common/file.hpp"
+#include "autolink/record/file/chunk_codec.hpp"
 
 namespace autolink {
 namespace record {
@@ -128,6 +129,65 @@ bool RecordFileReader::ReadSection(Section* section) {
         AERROR << "Read fd failed, fd_: " << fd_
                << ", expect count: " << sizeof(struct Section)
                << ", actual count: " << count;
+        return false;
+    }
+    return true;
+}
+
+bool RecordFileReader::ReadChunkBody(int64_t size, proto::ChunkBody* body) {
+    if (body == nullptr) {
+        return false;
+    }
+    if (size < 0) {
+        AERROR << "Invalid chunk body size: " << size;
+        return false;
+    }
+    std::string payload;
+    payload.resize(static_cast<size_t>(size));
+    if (size > 0) {
+        const ssize_t count =
+            read(fd_, payload.empty() ? nullptr : &payload[0],
+                 static_cast<size_t>(size));
+        if (count != size) {
+            AERROR << "Read chunk body failed, expect: " << size
+                   << ", actual: " << count;
+            return false;
+        }
+    }
+
+    auto parse_body = [&](const std::string& bytes) {
+        return body->ParseFromArray(bytes.data(),
+                                    static_cast<int>(bytes.size()));
+    };
+
+    const auto compress = header_.compress();
+    if (compress == proto::CompressType::COMPRESS_NONE) {
+        if (parse_body(payload)) {
+            return true;
+        }
+        std::string decoded;
+        if (DecompressChunkBody(proto::CompressType::COMPRESS_LZ4, payload,
+                                &decoded) &&
+            parse_body(decoded)) {
+            return true;
+        }
+        if (DecompressChunkBody(proto::CompressType::COMPRESS_BZ2, payload,
+                                &decoded) &&
+            parse_body(decoded)) {
+            return true;
+        }
+        AERROR << "Parse uncompressed chunk body failed (compress=" << compress
+               << ", size=" << size << ")";
+        return false;
+    }
+
+    std::string raw;
+    if (!DecompressChunkBody(compress, payload, &raw)) {
+        AERROR << "Decompress chunk body failed, compress=" << compress;
+        return false;
+    }
+    if (!parse_body(raw)) {
+        AERROR << "Parse decompressed chunk body failed";
         return false;
     }
     return true;

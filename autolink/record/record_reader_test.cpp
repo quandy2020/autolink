@@ -25,6 +25,7 @@ namespace autolink {
 namespace record {
 
 using autolink::message::RawMessage;
+using autolink::proto::CompressType;
 
 constexpr char kChannelName1[] = "/test/channel1";
 constexpr char kMessageType1[] = "autolink.proto.Test";
@@ -117,6 +118,57 @@ TEST(RecordTest, TestReaderOrder) {
     }
 
     ASSERT_FALSE(reader.ReadMessage(&message));
+    ASSERT_FALSE(remove(kTestFile));
+}
+
+TEST(RecordTest, TestLz4ChunkCompression) {
+    RecordWriter writer;
+    writer.SetSizeOfFileSegmentation(0);
+    writer.SetIntervalOfFileSegmentation(0);
+    ASSERT_TRUE(writer.SetCompression(CompressType::COMPRESS_LZ4));
+    ASSERT_TRUE(writer.Open(kTestFile));
+    writer.WriteChannel(kChannelName1, kMessageType1, kProtoDesc);
+    for (uint32_t i = 0; i < kMessageNum; ++i) {
+        auto msg = std::make_shared<RawMessage>(
+            std::string(256, static_cast<char>('a' + (i % 26))));
+        writer.WriteMessage(kChannelName1, msg, i);
+    }
+    writer.Close();
+
+    RecordReader reader(kTestFile);
+    ASSERT_EQ(CompressType::COMPRESS_LZ4, reader.GetHeader().compress());
+    RecordMessage message;
+    for (uint32_t i = 0; i < kMessageNum; ++i) {
+        ASSERT_TRUE(reader.ReadMessage(&message));
+        ASSERT_EQ(kChannelName1, message.channel_name);
+        ASSERT_EQ(std::string(256, static_cast<char>('a' + (i % 26))),
+                  message.content);
+        ASSERT_EQ(i, message.time);
+    }
+    ASSERT_FALSE(reader.ReadMessage(&message));
+    ASSERT_FALSE(remove(kTestFile));
+}
+
+TEST(RecordTest, TestBz2ChunkCompression) {
+    RecordWriter writer;
+    writer.SetSizeOfFileSegmentation(0);
+    writer.SetIntervalOfFileSegmentation(0);
+    ASSERT_TRUE(writer.SetCompression(CompressType::COMPRESS_BZ2));
+    ASSERT_TRUE(writer.Open(kTestFile));
+    writer.WriteChannel(kChannelName1, kMessageType1, kProtoDesc);
+    for (uint32_t i = 0; i < kMessageNum; ++i) {
+        auto msg = std::make_shared<RawMessage>(std::to_string(i));
+        writer.WriteMessage(kChannelName1, msg, i);
+    }
+    writer.Close();
+
+    RecordReader reader(kTestFile);
+    ASSERT_EQ(CompressType::COMPRESS_BZ2, reader.GetHeader().compress());
+    RecordMessage message;
+    for (uint32_t i = 0; i < kMessageNum; ++i) {
+        ASSERT_TRUE(reader.ReadMessage(&message));
+        ASSERT_EQ(std::to_string(i), message.content);
+    }
     ASSERT_FALSE(remove(kTestFile));
 }
 

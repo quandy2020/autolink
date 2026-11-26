@@ -50,6 +50,7 @@ readonly BUILD_TARGETS=(
   //:autolink
   //:mainboard
   //:autolink_cli
+  //:autolink_bridge
 )
 
 # ---------------------------------------------------------------------------
@@ -363,6 +364,9 @@ install_binaries() {
   install -m 755 "${bin}/mainboard" "${dest}/bin/mainboard"
   # CMake historically used OUTPUT_NAME "autolink" for the CLI.
   install -m 755 "${bin}/autolink_cli" "${dest}/bin/autolink"
+  if [[ -e "${bin}/autolink_bridge" ]]; then
+    install -m 755 "${bin}/autolink_bridge" "${dest}/bin/autolink_bridge"
+  fi
 }
 
 install_source_headers() {
@@ -497,7 +501,7 @@ status_print_bazel_bin() {
   echo "bazel-bin : ${bin:-'(not built yet)'}"
   [[ -n "${bin}" ]] || return 0
   local f
-  for f in libautolink.so mainboard autolink_cli; do
+  for f in libautolink.so mainboard autolink_cli autolink_bridge; do
     if [[ -e "${bin}/${f}" ]]; then
       echo "  artifact: ${f}  ($(du -h "${bin}/${f}" | awk '{print $1}'))"
     else
@@ -513,7 +517,7 @@ status_print_prefix() {
   fi
   echo "install   : present"
   local f
-  for f in lib/libautolink.so bin/autolink bin/mainboard; do
+  for f in lib/libautolink.so bin/autolink bin/mainboard bin/autolink_bridge; do
     if [[ -e "${PREFIX}/${f}" ]]; then
       echo "  present : ${f}"
     else

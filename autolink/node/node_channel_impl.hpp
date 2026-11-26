@@ -239,6 +239,8 @@ void NodeChannelImpl::FillInAttr(proto::RoleAttributes* attr) {
     attr->set_process_id(node_attr_.process_id());
     attr->set_node_name(node_attr_.node_name());
     attr->set_node_id(node_attr_.node_id());
+    attr->set_channel_name(
+        GlobalData::CanonicalChannelName(attr->channel_name()));
     auto channel_id = GlobalData::RegisterChannel(attr->channel_name());
     attr->set_channel_id(channel_id);
     if (attr->message_type().empty()) {

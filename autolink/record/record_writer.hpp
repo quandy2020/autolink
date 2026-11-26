@@ -125,6 +125,11 @@ public:
     bool SetIntervalOfFileSegmentation(uint64_t time_sec);
 
     /**
+     * @brief Compress chunk bodies (lz4 / bz2 / none). Call before Open.
+     */
+    bool SetCompression(proto::CompressType type);
+
+    /**
      * @brief Get message number by channel name.
      *
      * @param channel_name

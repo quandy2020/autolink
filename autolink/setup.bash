@@ -36,7 +36,8 @@ export AUTOLINK_DOMAIN_ID=80
 export AUTOLINK_IP=127.0.0.1
 # export AUTOLINK_TOPOLOGY_BACKEND=local
 
-export GLOG_log_dir="${AUTOLINK_ROOT_DIR}/data/log"
+export GLOG_log_dir="${GLOG_log_dir:-${HOME}/.autonomy/log}"
+mkdir -p -- "${GLOG_log_dir}"
 export GLOG_alsologtostderr=0
 export GLOG_colorlogtostderr=1
 export GLOG_minloglevel=0

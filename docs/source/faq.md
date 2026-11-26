@@ -52,3 +52,12 @@ export PYTHONPATH=$PWD/build/python
 ## CLI 相关？
 
 完整命令见 [CLI](tools/cli.md)；冒烟：`./scripts/cli_e2e_smoke.sh build`。
+
+## Foxglove Studio 连不上 / 看不到消息？
+
+1. bridge 已启动：`autolink_bridge` 或 `autolink bridge`，默认 `ws://<host>:8765`  
+2. Studio 选 **Foxglove WebSocket**（不是普通 Raw WebSocket）  
+3. 拓扑上已有 Writer：`autolink channel list -v`；bridge 日志应有 `Advertised channel`  
+4. 勾选 Topic 后才会建 Reader；protobuf 模式需要 Writer 带 `proto_desc`  
+
+详见 [Foxglove Bridge](tools/bridge.md)。

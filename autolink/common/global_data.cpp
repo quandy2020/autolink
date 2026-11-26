@@ -281,17 +281,18 @@ std::string GlobalData::GetNodeById(uint64_t id) {
 }
 
 uint64_t GlobalData::RegisterChannel(const std::string& channel) {
-    auto id = Hash(channel);
+    const std::string name = CanonicalChannelName(channel);
+    auto id = Hash(name);
     while (channel_id_map_.Has(id)) {
-        std::string* name = nullptr;
-        channel_id_map_.Get(id, &name);
-        if (channel == *name) {
+        std::string* stored = nullptr;
+        channel_id_map_.Get(id, &stored);
+        if (name == *stored) {
             break;
         }
         ++id;
-        AWARN << "Channel name hash collision: " << channel << " <=> " << *name;
+        AWARN << "Channel name hash collision: " << name << " <=> " << *stored;
     }
-    channel_id_map_.Set(id, channel);
+    channel_id_map_.Set(id, name);
     return id;
 }
 
