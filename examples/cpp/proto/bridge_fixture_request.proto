@@ -1,0 +1,10 @@
+syntax = "proto3";
+
+package autolink.examples.bridge_fixture;
+
+// This file is linked into the fixture only. The bridge must discover its
+// custom service schema without seeing it in the telemetry channel.
+message Request {
+  uint64 request_key = 1;
+  string label = 2;
+}

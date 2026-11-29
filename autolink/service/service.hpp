@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <functional>
 #include <list>
 #include <memory>
@@ -119,6 +120,19 @@ private:
         return request_receiver_ != nullptr;
     }
 
+    template <typename MessageT>
+    static void AddTopologyDescriptor(proto::RoleAttributes* attr,
+                                      std::size_t max_bytes) {
+        if (max_bytes == 0) {
+            return;
+        }
+        std::string desc;
+        message::GetDescriptorString<MessageT>(attr->message_type(), &desc);
+        if (desc.size() <= max_bytes) {
+            attr->set_proto_desc(std::move(desc));
+        }
+    }
+
     void JoinTheTopology();
     void LeaveTheTopology();
     void OnChannelChange(const proto::ChangeMsg& change_msg);
@@ -137,7 +151,9 @@ private:
 
     proto::RoleAttributes response_writer_attr_;
     proto::RoleAttributes request_reader_attr_;
+    proto::RoleAttributes server_attr_;
     service_discovery::ChannelManagerPtr channel_manager_;
+    service_discovery::ServiceManagerPtr service_manager_;
     ChangeConnection change_conn_;
     std::shared_ptr<CallbackState> callback_state_;  ///< Fresh gate per service Init generation.
 
@@ -170,6 +186,10 @@ void Service<Request, Response>::destroy() {
     // An admitted worker may still send its response. Leaving first disables
     // clients' matching response listeners before that worker can complete.
     LeaveTheTopology();
+    if (service_manager_) {
+        service_manager_->Leave(server_attr_, proto::RoleType::ROLE_SERVER);
+        service_manager_.reset();
+    }
     request_receiver_.reset();
     response_transmitter_.reset();
     channel_manager_ = nullptr;
@@ -214,8 +234,6 @@ bool Service<Request, Response>::Init() {
     auto channel_id = common::GlobalData::RegisterChannel(response_channel_);
     role.set_channel_id(channel_id);
     role.set_message_type(message::MessageType<Response>());
-    // Omit proto_desc on topology Join: large descriptors were observed to be
-    // dropped from TRANSIENT_LOCAL history for late joiners over CycloneDDS.
     role.mutable_qos_profile()->CopyFrom(
         transport::QosProfileConf::QOS_PROFILE_SERVICES_DEFAULT);
     auto transport = transport::Transport::Instance();
@@ -267,12 +285,30 @@ bool Service<Request, Response>::Init() {
     request_reader_attr_.CopyFrom(role);
     request_reader_attr_.set_id(request_receiver_->id().HashValue());
 
-    channel_manager_ =
-        service_discovery::TopologyManager::Instance()->channel_manager();
+    auto* topology = service_discovery::TopologyManager::Instance();
+    channel_manager_ = topology->channel_manager();
+    // Keep descriptors on the discovery roles. DDS discovery retains its
+    // compact type-name-only announcements for late joiners.
+    const auto descriptor_limit = topology->ServiceDescriptorLimit();
+    AddTopologyDescriptor<Request>(&request_reader_attr_, descriptor_limit);
+    AddTopologyDescriptor<Response>(&response_writer_attr_, descriptor_limit);
     JoinTheTopology();
 
     inited_ = true;
     thread_ = std::thread(&Service<Request, Response>::Process, this);
+
+    server_attr_.set_host_name(role.host_name());
+    server_attr_.set_host_ip(role.host_ip());
+    server_attr_.set_process_id(role.process_id());
+    server_attr_.set_node_name(node_name_);
+    server_attr_.set_node_id(common::GlobalData::RegisterNode(node_name_));
+    server_attr_.set_service_name(service_name_);
+    server_attr_.set_service_id(common::GlobalData::RegisterService(service_name_));
+    server_attr_.set_id(response_writer_attr_.id());
+    service_manager_ = topology->service_manager();
+    if (service_manager_) {
+        service_manager_->Join(server_attr_, proto::RoleType::ROLE_SERVER);
+    }
     return true;
 }
 

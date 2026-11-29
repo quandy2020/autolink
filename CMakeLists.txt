@@ -26,6 +26,8 @@ if(NOT autocmake_FOUND)
 endif()
 
 option(AUTOLINK_BUILD_TOOLS "Build autolink tools" ON)
+option(AUTOLINK_BUILD_CLI "Build the Autolink command-line tools" ON)
+option(AUTOLINK_BRIDGE_TLS "Enable TLS for the WebSocket bridge" OFF)
 option(AUTOLINK_BUILD_TEST "Build unit tests" ON)
 option(AUTOLINK_BUILD_EXAMPLES "Build examples" ON)
 option(AUTOLINK_BUILD_PYTHON "Build Python bindings" ON)
@@ -72,20 +74,38 @@ target_include_directories(nlohmann_json INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/json/single_include")
 add_library(nlohmann_json::nlohmann_json ALIAS nlohmann_json)
 
-# Embedded HTTP/WebSocket (git submodule → thirdparty/civetweb). WebSocket only, no SSL.
-add_library(civetweb STATIC
-  "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/civetweb/src/civetweb.c")
-target_include_directories(civetweb PUBLIC
-  "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/civetweb/include")
-target_compile_definitions(civetweb PUBLIC
-  USE_WEBSOCKET
-  NO_SSL
-  NO_CGI
-  NO_CACHING)
-find_package(Threads REQUIRED)
-target_link_libraries(civetweb PUBLIC Threads::Threads)
-if(UNIX AND NOT APPLE)
-  target_link_libraries(civetweb PUBLIC dl)
+# Embedded WebSocket server with an optional TLS listener.
+if(AUTOLINK_BUILD_TOOLS)
+  enable_language(C)
+  set(_civetweb_source "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/civetweb/src/civetweb.c")
+  set(_civetweb_patch "${CMAKE_CURRENT_SOURCE_DIR}/autolink/tools/bridge/civetweb_frame_limit.patch")
+  set(_civetweb_prepare "${CMAKE_CURRENT_SOURCE_DIR}/scripts/prepare_bridge_civetweb.sh")
+  set(_civetweb_prepared "${CMAKE_CURRENT_BINARY_DIR}/generated/bridge/civetweb.c")
+  add_custom_command(OUTPUT "${_civetweb_prepared}"
+    COMMAND sh "${_civetweb_prepare}" "${_civetweb_source}" "${_civetweb_patch}" "${_civetweb_prepared}"
+    DEPENDS "${_civetweb_source}" "${_civetweb_patch}" "${_civetweb_prepare}"
+    VERBATIM)
+  add_library(civetweb STATIC "${_civetweb_prepared}")
+  target_include_directories(civetweb
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/civetweb/include"
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/civetweb/src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/autolink/tools/bridge")
+  target_compile_definitions(civetweb PUBLIC
+    USE_WEBSOCKET
+    NO_CGI
+    NO_CACHING)
+  if(AUTOLINK_BRIDGE_TLS)
+    find_package(OpenSSL REQUIRED)
+    target_compile_definitions(civetweb PUBLIC AUTOLINK_BRIDGE_WITH_TLS PRIVATE NO_SSL_DL)
+    target_link_libraries(civetweb PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+  else()
+    target_compile_definitions(civetweb PRIVATE NO_SSL)
+  endif()
+  find_package(Threads REQUIRED)
+  target_link_libraries(civetweb PUBLIC Threads::Threads)
+  if(UNIX AND NOT APPLE)
+    target_link_libraries(civetweb PUBLIC dl)
+  endif()
 endif()
 
 add_subdirectory(autolink)

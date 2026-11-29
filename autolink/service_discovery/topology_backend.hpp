@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <atomic>
 #include <chrono>
@@ -43,6 +44,8 @@ public:
     virtual int64_t Subscribe(proto::ChangeType type, const ChangeCallback& callback) = 0;
     virtual void Unsubscribe(int64_t subscription_id) = 0;
     virtual bool Publish(const proto::ChangeMsg& msg) = 0;
+    // Byte budget for a service endpoint's optional Protobuf descriptor.
+    virtual std::size_t ServiceDescriptorLimit() const { return 0; }
     virtual void Shutdown() = 0;
 };
 
@@ -53,6 +56,7 @@ public:
     int64_t Subscribe(proto::ChangeType type, const ChangeCallback& callback) override;
     void Unsubscribe(int64_t subscription_id) override;
     bool Publish(const proto::ChangeMsg& msg) override;
+    std::size_t ServiceDescriptorLimit() const override { return 64 * 1024; }
     void Shutdown() override;
 
 private:

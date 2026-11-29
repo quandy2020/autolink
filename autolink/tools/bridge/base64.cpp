@@ -4,13 +4,19 @@
 
 #include "autolink/tools/bridge/base64.hpp"
 
+#include <cstdint>
+#include <utility>
+
 namespace autolink {
 namespace tools {
-namespace foxglove {
+namespace bridge {
+
+namespace {
+constexpr const char kAlphabet[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+}  // namespace
 
 std::string Base64Encode(std::string_view input) {
-    constexpr const char kAlphabet[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string result;
     result.reserve((input.size() + 2) / 3 * 4);
 
@@ -44,6 +50,48 @@ std::string Base64Encode(std::string_view input) {
     return result;
 }
 
-}  // namespace foxglove
+bool Base64Decode(std::string_view input, std::string* output) {
+    if (input.size() % 4 != 0) {
+        return false;
+    }
+    std::string result;
+    result.reserve(input.size() / 4 * 3);
+    const std::string_view alphabet(kAlphabet);
+    for (size_t offset = 0; offset < input.size(); offset += 4) {
+        uint32_t value = 0;
+        unsigned padding = 0;
+        for (unsigned i = 0; i < 4; ++i) {
+            const char c = input[offset + i];
+            value <<= 6;
+            if (c == '=') {
+                if (i < 2 || offset + 4 != input.size()) {
+                    return false;
+                }
+                ++padding;
+            } else {
+                const auto digit = alphabet.find(c);
+                if (padding || digit == std::string_view::npos) {
+                    return false;
+                }
+                value |= static_cast<uint32_t>(digit);
+            }
+        }
+        if ((padding == 1 && (value & 0xff) != 0) ||
+            (padding == 2 && (value & 0xffff) != 0)) {
+            return false;
+        }
+        result.push_back(static_cast<char>(value >> 16));
+        if (padding < 2) {
+            result.push_back(static_cast<char>(value >> 8));
+        }
+        if (padding == 0) {
+            result.push_back(static_cast<char>(value));
+        }
+    }
+    *output = std::move(result);
+    return true;
+}
+
+}  // namespace bridge
 }  // namespace tools
 }  // namespace autolink

@@ -9,6 +9,7 @@
 namespace autolink {
 namespace tools {
 
+void ConfigureBridge(CLI::App& app);
 void SetupBridge(CLI::App& app);
 
 }  // namespace tools

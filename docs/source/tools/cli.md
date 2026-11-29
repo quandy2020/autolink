@@ -240,27 +240,14 @@ autolink launch stop
 
 ## bridge
 
-Foxglove Studio WebSocket 桥接。详细用法见 [Foxglove Bridge](bridge.md)。
-
-```text
-autolink bridge [--host ADDR] [-p|--port PORT] [--encoding protobuf|json] [--name NAME]
-```
-
-| 选项 | 默认 | 说明 |
-|---|---|---|
-| `--host` | `0.0.0.0` | 监听地址 |
-| `-p, --port` | `8765` | WebSocket 端口 |
-| `--encoding` | `protobuf` | `protobuf` 或 `json` |
-| `--name` | `autolink_bridge` | Studio `serverInfo.name` |
+启动 Autolink 的 WebSocket 调试服务。两个入口的选项相同，默认监听 `127.0.0.1:8765`。
 
 ```bash
-autolink bridge
-autolink bridge --port 9000 --encoding json
-# 独立二进制（等价）
-autolink_bridge --host 0.0.0.0 --port 8765
+autolink bridge --topic-whitelist 'channel/.*'
+autolink_bridge --port 9000 --encoding json
 ```
 
-Studio 连接：`ws://<host>:8765`（协议 Foxglove WebSocket）。
+完整配置、连接图和发送队列行为见 [Autolink WebSocket Bridge](bridge.md)。
 
 ---
 
@@ -326,7 +313,7 @@ autolink [--wait N]
   action   list|info|send_goal
   param    list|get|set
   recorder info|record|play|split|recover
-  bridge   [--host] [-p] [--encoding] [--name]
+  bridge   [--host] [-p] [--encoding] [--topic-whitelist] [--send-buffer-limit]
   launch   start|stop|list
   monitor  [-c channel]
   doctor

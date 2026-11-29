@@ -69,6 +69,9 @@ public:
      */
     void GetServers(RoleAttrVec* servers);
 
+    // Get all service clients, including clients whose server is offline.
+    void GetClients(RoleAttrVec* clients);
+
     /**
      * @brief Get the Clients object that subscribes `service_name`
      *

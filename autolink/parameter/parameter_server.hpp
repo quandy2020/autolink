@@ -60,6 +60,8 @@ public:
      */
     void SetParameter(const Parameter& parmeter);
 
+    void UnsetParameter(const std::string& parameter_name);
+
     /**
      * @brief Get the Parameter object
      *
@@ -79,12 +81,13 @@ public:
 
 private:
     std::shared_ptr<Node> node_;
-    std::shared_ptr<Service<ParamName, Param>> get_parameter_service_;
-    std::shared_ptr<Service<Param, BoolResult>> set_parameter_service_;
-    std::shared_ptr<Service<NodeName, Params>> list_parameters_service_;
-
     std::mutex param_map_mutex_;
     std::unordered_map<std::string, Param> param_map_;
+
+    std::shared_ptr<Service<ParamName, Param>> get_parameter_service_;
+    std::shared_ptr<Service<Param, BoolResult>> set_parameter_service_;
+    std::shared_ptr<Service<ParamName, BoolResult>> unset_parameter_service_;
+    std::shared_ptr<Service<NodeName, Params>> list_parameters_service_;
 };
 
 }  // namespace autolink

@@ -16,11 +16,21 @@
 
 #include "autolink/node/node.hpp"
 
+#include <algorithm>
+#include <vector>
+
+#include <google/protobuf/descriptor.h>
+#include <google/protobuf/descriptor.pb.h>
+
 #include "autolink/autolink.hpp"
+#include "autolink/common/types.hpp"
 #include "autolink/init.hpp"
 #include "autolink/node/reader.hpp"
 #include "autolink/node/writer.hpp"
+#include "autolink/proto/parameter.pb.h"
+#include "autolink/proto/proto_desc.pb.h"
 #include "autolink/proto/unit_test.pb.h"
+#include "autolink/service_discovery/topology_manager.hpp"
 #include "gtest/gtest.h"
 
 namespace autolink {
@@ -59,6 +69,76 @@ TEST(NodeTest, cases) {
 
     node->Observe();
     node->ClearData();
+}
+
+TEST(NodeTest, ServiceRegistrationFollowsServerLifetime) {
+    auto node = CreateNode("service_lifetime_test");
+    ASSERT_NE(node, nullptr);
+    auto manager =
+        service_discovery::TopologyManager::Instance()->service_manager();
+    const std::string name = "service_lifetime_test_call";
+    auto create_server = [&] {
+        return node->CreateService<Chatter, proto::BoolResult>(
+            name, [](const std::shared_ptr<Chatter>&,
+                     std::shared_ptr<proto::BoolResult>& response) {
+                response->set_value(true);
+            });
+    };
+    auto old_server = create_server();
+    ASSERT_NE(old_server, nullptr);
+    EXPECT_TRUE(manager->HasService(name));
+    auto replacement = create_server();
+    ASSERT_NE(replacement, nullptr);
+
+    old_server->destroy();
+    EXPECT_TRUE(manager->HasService(name));
+    replacement->destroy();
+    EXPECT_FALSE(manager->HasService(name));
+
+    EXPECT_NE(create_server(), nullptr);
+    EXPECT_FALSE(manager->HasService(name));
+}
+
+TEST(NodeTest, ServiceEndpointsAdvertiseTheirOwnSchemas) {
+    auto* topology = service_discovery::TopologyManager::Instance();
+    if (topology->ServiceDescriptorLimit() == 0) {
+        GTEST_SKIP() << "The selected discovery backend does not publish "
+                        "service schemas";
+    }
+    auto node = CreateNode("service_descriptor_test");
+    ASSERT_NE(node, nullptr);
+
+    const std::string name = "service_descriptor_test_call";
+    auto server = node->CreateService<Chatter, proto::BoolResult>(
+        name, [](const std::shared_ptr<Chatter>&,
+                 std::shared_ptr<proto::BoolResult>& response) {
+            response->set_value(true);
+        });
+    ASSERT_NE(server, nullptr);
+
+    std::vector<proto::RoleAttributes> request_readers, response_writers;
+    topology->channel_manager()->GetReadersOfChannel(
+        name + SRV_CHANNEL_REQ_SUFFIX, &request_readers);
+    topology->channel_manager()->GetWritersOfChannel(
+        name + SRV_CHANNEL_RES_SUFFIX, &response_writers);
+    auto expect_schema = [&](const auto& roles, const auto* descriptor) {
+        const auto role =
+            std::find_if(roles.begin(), roles.end(), [&](const auto& entry) {
+                return entry.node_name() == node->Name() &&
+                       entry.process_id() ==
+                           common::GlobalData::Instance()->ProcessId();
+            });
+        ASSERT_NE(role, roles.end());
+        EXPECT_EQ(role->message_type(), descriptor->full_name());
+        ASSERT_FALSE(role->proto_desc().empty());
+        proto::ProtoDesc wrapped;
+        ASSERT_TRUE(wrapped.ParseFromString(role->proto_desc()));
+        google::protobuf::FileDescriptorProto file;
+        ASSERT_TRUE(file.ParseFromString(wrapped.desc()));
+        EXPECT_EQ(file.name(), descriptor->file()->name());
+    };
+    expect_schema(request_readers, Chatter::descriptor());
+    expect_schema(response_writers, proto::BoolResult::descriptor());
 }
 
 }  // namespace autolink

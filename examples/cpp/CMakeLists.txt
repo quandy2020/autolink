@@ -45,5 +45,12 @@ foreach(_name IN ITEMS pod_talker_listener pod_talker pod_listener)
   autolink_example(${_name})
 endforeach()
 
+if(AUTOLINK_BUILD_TOOLS)
+  autocmake_protobuf(bridge_fixture_proto
+    SOURCES proto/bridge_fixture_request.proto proto/bridge_fixture_response.proto
+    IMPORTS "${CMAKE_CURRENT_SOURCE_DIR}/proto")
+  autolink_example(bridge_fixture examples_proto bridge_fixture_proto)
+endif()
+
 autolink_component_example(timer_component_example)
 autolink_component_example(common_component_example)

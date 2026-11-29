@@ -18,12 +18,9 @@
 
 #include <memory>
 #include <string>
-#include <vector>
 
-#include "autolink/common/global_data.hpp"
 #include "autolink/service/client.hpp"
 #include "autolink/service/service.hpp"
-#include "autolink/service_discovery/topology_manager.hpp"
 
 namespace autolink {
 
@@ -45,14 +42,7 @@ public:
      * @param node_name node name
      */
     explicit NodeServiceImpl(const std::string& node_name)
-        : node_name_(node_name) {
-        attr_.set_host_name(common::GlobalData::Instance()->HostName());
-        attr_.set_host_ip(common::GlobalData::Instance()->HostIp());
-        attr_.set_process_id(common::GlobalData::Instance()->ProcessId());
-        attr_.set_node_name(node_name);
-        auto node_id = common::GlobalData::RegisterNode(node_name);
-        attr_.set_node_id(node_id);
-    }
+        : node_name_(node_name) {}
 
     /**
      * @brief Forbid default-constructor
@@ -77,10 +67,7 @@ private:
     auto CreateClient(const std::string& service_name) ->
         typename std::shared_ptr<Client<Request, Response>>;
 
-    std::vector<std::weak_ptr<ServiceBase>> service_list_;
-    std::vector<std::weak_ptr<ClientBase>> client_list_;
     std::string node_name_;
-    proto::RoleAttributes attr_;
 };
 
 template <typename Request, typename Response>
@@ -93,12 +80,6 @@ auto NodeServiceImpl::CreateService(
         node_name_, service_name, service_callback);
     RETURN_VAL_IF(!service_ptr->Init(), nullptr);
 
-    service_list_.emplace_back(service_ptr);
-    attr_.set_service_name(service_name);
-    auto service_id = common::GlobalData::RegisterService(service_name);
-    attr_.set_service_id(service_id);
-    service_discovery::TopologyManager::Instance()->service_manager()->Join(
-        attr_, RoleType::ROLE_SERVER);
     return service_ptr;
 }
 
@@ -107,14 +88,8 @@ auto NodeServiceImpl::CreateClient(const std::string& service_name) ->
     typename std::shared_ptr<Client<Request, Response>> {
     auto client_ptr =
         std::make_shared<Client<Request, Response>>(node_name_, service_name);
+    client_ptr->track_service_client_ = true;
     RETURN_VAL_IF(!client_ptr->Init(), nullptr);
-
-    client_list_.emplace_back(client_ptr);
-    attr_.set_service_name(service_name);
-    auto service_id = common::GlobalData::RegisterService(service_name);
-    attr_.set_service_id(service_id);
-    service_discovery::TopologyManager::Instance()->service_manager()->Join(
-        attr_, RoleType::ROLE_CLIENT);
     return client_ptr;
 }
 

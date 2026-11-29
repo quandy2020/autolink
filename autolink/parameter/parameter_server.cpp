@@ -46,6 +46,16 @@ ParameterServer::ParameterServer(const std::shared_ptr<Node>& node)
             response->set_value(true);
         });
 
+    unset_parameter_service_ = node_->CreateService<ParamName, BoolResult>(
+        FixParameterServiceName(name, UNSET_PARAMETER_SERVICE_NAME),
+        [this](const std::shared_ptr<ParamName>& request,
+               std::shared_ptr<BoolResult>& response) {
+            if (!request->value().empty()) {
+                UnsetParameter(request->value());
+                response->set_value(true);
+            }
+        });
+
     list_parameters_service_ = node_->CreateService<NodeName, Params>(
         FixParameterServiceName(name, LIST_PARAMETERS_SERVICE_NAME),
         [this](const std::shared_ptr<NodeName>& request,
@@ -61,6 +71,11 @@ ParameterServer::ParameterServer(const std::shared_ptr<Node>& node)
 void ParameterServer::SetParameter(const Parameter& parameter) {
     std::lock_guard<std::mutex> lock(param_map_mutex_);
     param_map_[parameter.Name()] = parameter.ToProtoParam();
+}
+
+void ParameterServer::UnsetParameter(const std::string& parameter_name) {
+    std::lock_guard<std::mutex> lock(param_map_mutex_);
+    param_map_.erase(parameter_name);
 }
 
 bool ParameterServer::GetParameter(const std::string& parameter_name,

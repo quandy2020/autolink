@@ -76,6 +76,10 @@ bool RoleServer::Match(const RoleAttributes& target_attr) const {
         return false;
     }
 
+    if (target_attr.id() != 0 && target_attr.id() != attributes_.id()) {
+        return false;
+    }
+
     return RoleBase::Match(target_attr);
 }
 

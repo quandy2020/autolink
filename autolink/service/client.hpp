@@ -163,6 +163,8 @@ public:
     }
 
 private:
+    friend class NodeServiceImpl;
+
     /** @brief Callback generation whose closed gate outlives copied listeners. */
     struct CallbackState {
         std::recursive_mutex mutex;  ///< Waits for an active callback before closing its owner.
@@ -186,11 +188,12 @@ private:
                        const transport::MessageInfo&)>
         response_callback_;
 
-    std::unordered_map<uint64_t,
-                       std::tuple<SharedPromise, CallbackType, SharedFuture, SharedRequest>>
+    std::unordered_map<uint64_t, std::tuple<SharedPromise, CallbackType,
+                                            SharedFuture, SharedRequest>>
         pending_requests_;
     std::mutex pending_requests_mutex_;
-    std::shared_ptr<CallbackState> callback_state_;  ///< Fresh gate per Init; old callbacks stay closed.
+    std::shared_ptr<CallbackState>
+        callback_state_;  ///< Fresh gate per Init; old callbacks stay closed.
 
     std::shared_ptr<transport::Transmitter<Request>> request_transmitter_;
     std::shared_ptr<transport::Receiver<Response>> response_receiver_;
@@ -200,6 +203,9 @@ private:
     proto::RoleAttributes request_writer_attr_;
     proto::RoleAttributes response_reader_attr_;
     service_discovery::ChannelManagerPtr channel_manager_;
+    bool track_service_client_ = false;
+    proto::RoleAttributes client_role_;
+    service_discovery::ServiceManagerPtr service_manager_;
     ChangeConnection change_conn_;
 
     transport::Identity writer_id_;
@@ -216,6 +222,10 @@ void Client<Request, Response>::Destroy() {
         return;
     }
     LeaveTheTopology();
+    if (service_manager_) {
+        service_manager_->Leave(client_role_, proto::RoleType::ROLE_CLIENT);
+        service_manager_.reset();
+    }
     {
         std::lock_guard<std::mutex> lock(pending_requests_mutex_);
         pending_requests_.clear();
@@ -287,6 +297,22 @@ bool Client<Request, Response>::Init() {
     channel_manager_ =
         service_discovery::TopologyManager::Instance()->channel_manager();
     JoinTheTopology();
+    if (track_service_client_) {
+        client_role_.set_host_name(role.host_name());
+        client_role_.set_host_ip(role.host_ip());
+        client_role_.set_process_id(role.process_id());
+        client_role_.set_node_name(node_name_);
+        client_role_.set_node_id(common::GlobalData::RegisterNode(node_name_));
+        client_role_.set_service_name(service_name_);
+        client_role_.set_service_id(
+            common::GlobalData::RegisterService(service_name_));
+        client_role_.set_id(request_writer_attr_.id());
+        service_manager_ =
+            service_discovery::TopologyManager::Instance()->service_manager();
+        if (service_manager_) {
+            service_manager_->Join(client_role_, proto::RoleType::ROLE_CLIENT);
+        }
+    }
     return true;
 }
 

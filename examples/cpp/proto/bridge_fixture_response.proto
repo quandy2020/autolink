@@ -1,0 +1,8 @@
+syntax = "proto3";
+
+package autolink.examples.bridge_fixture;
+
+message Response {
+  bytes echoed_label = 4;
+  uint64 copied_key = 5;
+}

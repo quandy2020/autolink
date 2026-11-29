@@ -1,0 +1,291 @@
+/******************************************************************************
+ * Copyright 2025 The Openbot Authors (duyongquan)
+ *****************************************************************************/
+
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+
+#include "autolink/tools/bridge/bridge_protocol.hpp"
+#include "autolink/tools/bridge/control_backend.hpp"
+#include "civetweb.h"
+
+namespace autolink {
+namespace tools {
+namespace bridge {
+
+class WebSocketServer
+{
+public:
+    explicit WebSocketServer(BridgeOptions options,
+                             std::unique_ptr<ControlBackend> backend = nullptr);
+    ~WebSocketServer();
+
+    WebSocketServer(const WebSocketServer&) = delete;
+    WebSocketServer& operator=(const WebSocketServer&) = delete;
+
+    bool Start();
+    void Stop();
+
+    // Returns IDs in input order. An oversized description receives ID zero.
+    std::vector<ChannelId> AddChannels(std::vector<ChannelWithoutId> channels);
+    void RemoveChannels(const std::vector<ChannelId>& channel_ids);
+    void UpdateGraph(ConnectionGraph graph);
+    void SendPendingGraphSnapshots();
+    void BroadcastTime(uint64_t timestamp_ns);
+
+    // With protobuf_alternative, reports whether a JSON subscriber is ready.
+    bool BroadcastMessage(ChannelId channel_id, uint64_t timestamp_ns,
+                          std::shared_ptr<const std::string> payload,
+                          bool protobuf_alternative = false);
+    struct Demand {
+        std::unordered_set<ChannelId> channels;
+        bool graph = false;
+        bool graph_snapshot_pending = false;
+        bool topology_changed = false;
+        uint64_t revision = 0;
+    };
+    Demand TakeDemand();
+    void NotifyTopologyChange();
+    void WaitForDemandChange(uint64_t revision,
+                             std::chrono::steady_clock::time_point deadline);
+
+private:
+    enum class FrameKind { Text, Graph, BinaryControl, Clock, LatestTopic };
+    using InitialFrames = std::vector<std::shared_ptr<const std::string>>;
+
+    struct Frame {
+        std::shared_ptr<const std::string> payload;
+        std::optional<SubscriptionId> subscription;
+        uint64_t timestamp_ns = 0;
+        FrameKind kind = FrameKind::Text;
+        uint64_t enqueue_sequence = 0;
+
+        bool IsData() const {
+            return subscription.has_value() || kind == FrameKind::Clock;
+        }
+
+        size_t Cost() const {
+            return sizeof(Frame) + payload->size() + 13;
+        }
+    };
+
+    struct ClientInfo {
+        ClientId id = 0;
+        std::unordered_map<SubscriptionId, ChannelId> subscription_channels;
+        bool graph_subscribed = false;
+        bool graph_initialized = false;
+        bool graph_delta = false;
+        bool graph_queued = false;
+        bool closing = false;
+        std::optional<std::string> close_payload;
+        std::optional<int> fragment_opcode;
+        std::string fragments;
+        size_t queued_data_bytes = 0;
+        size_t in_flight_data_bytes = 0;
+        size_t queued_control_bytes = 0;
+        uint64_t dropped_data = 0;
+        uint64_t dropped_data_bytes = 0;
+        uint64_t sent_topic_frames = 0;
+        uint64_t sent_topic_bytes = 0;
+        uint64_t rate_limited_topic_frames = 0;
+        uint64_t oversized_topic_frames = 0;
+        uint64_t skipped_json_encodes = 0;
+        uint64_t coalesced_graph_frames = 0;
+        uint64_t coalesced_clock_frames = 0;
+        uint64_t coalesced_topic_frames = 0;
+        uint64_t rejected_requests = 0;
+        uint64_t expired_requests = 0;
+        uint64_t next_frame_sequence = 0;
+        std::deque<Frame> data_frames;
+        std::list<Frame> latest_frames;
+        std::unordered_map<SubscriptionId, std::list<Frame>::iterator>
+            latest_by_subscription;
+        std::optional<Frame> pending_clock;
+        std::deque<Frame> control_frames;
+        std::shared_ptr<const InitialFrames> initial_frames;
+        size_t next_initial_frame = 0;
+        std::condition_variable ready;
+        std::thread sender;
+
+        Frame* DataFront() {
+            auto* front = data_frames.empty() ? nullptr : &data_frames.front();
+            if (!latest_frames.empty() &&
+                (!front || latest_frames.front().enqueue_sequence <
+                               front->enqueue_sequence)) {
+                front = &latest_frames.front();
+            }
+            if (pending_clock &&
+                (!front || pending_clock->enqueue_sequence <
+                               front->enqueue_sequence)) {
+                front = &*pending_clock;
+            }
+            return front;
+        }
+
+        Frame PopDataFront() {
+            auto frame = std::move(*DataFront());
+            if (frame.kind == FrameKind::Clock) {
+                pending_clock.reset();
+            } else if (frame.kind == FrameKind::LatestTopic) {
+                latest_by_subscription.erase(*frame.subscription);
+                latest_frames.pop_front();
+            } else {
+                data_frames.pop_front();
+            }
+            queued_data_bytes -= frame.Cost();
+            return frame;
+        }
+
+        void ClearFrames() {
+            data_frames.clear();
+            latest_by_subscription.clear();
+            latest_frames.clear();
+            pending_clock.reset();
+            control_frames.clear();
+            initial_frames.reset();
+            queued_data_bytes = 0;
+            queued_control_bytes = 0;
+            graph_queued = false;
+        }
+    };
+
+    struct Subscriber {
+        SubscriptionId id;
+        std::chrono::milliseconds interval;
+        bool latest_only = false;
+        bool protobuf_alternative = false;
+        uint32_t max_payload_bytes = 0;
+        std::chrono::steady_clock::time_point next_delivery =
+            std::chrono::steady_clock::time_point::min();
+    };
+
+    struct SubscriptionOptions {
+        std::optional<std::chrono::milliseconds> interval;
+        std::optional<bool> latest_only;
+        bool protobuf_alternative = false;
+        std::optional<uint32_t> max_payload_bytes;
+    };
+
+    struct Request {
+        nlohmann::json message;
+        std::string binary;
+        size_t cost;
+        std::chrono::steady_clock::time_point expires;
+    };
+    struct RequestQueue {
+        std::unordered_map<ClientId, std::deque<Request>> by_client;
+        // Each client with pending requests has one entry in this FIFO.
+        std::deque<ClientId> ready_clients;
+        size_t count = 0;
+        size_t bytes = 0;
+        std::condition_variable ready;
+
+        void Clear() {
+            by_client.clear();
+            ready_clients.clear();
+            count = 0;
+            bytes = 0;
+        }
+    };
+
+    BridgeOptions options_;
+    std::unique_ptr<ControlBackend> backend_;
+    std::string auth_token_;
+    std::string browser_token_;
+    RequestQueue control_requests_;
+    RequestQueue asset_requests_;
+    bool client_cleanup_pending_ = false;
+    std::condition_variable senders_finished_;
+    size_t active_senders_ = 0;
+    uint64_t failed_frame_writes_ = 0;
+    std::thread control_worker_;
+    std::thread asset_worker_;
+    ClientId next_client_id_ = 1;
+    mg_context* context_ = nullptr;
+    std::atomic<bool> running_{false};
+    std::string session_id_;
+
+    mutable std::mutex mutex_;
+    ChannelId next_channel_id_ = 1;
+    std::unordered_map<ChannelId, std::string> channels_;
+    std::unordered_set<ChannelId> protobuf_alternatives_;
+    std::shared_ptr<const InitialFrames> initial_frames_;
+    std::unordered_map<const mg_connection*, std::unique_ptr<ClientInfo>>
+        clients_;
+    // Client pointers are valid while indexed. All access holds mutex_.
+    std::unordered_map<ClientId, ClientInfo*> active_clients_;
+    std::unordered_map<ChannelId, std::unordered_map<ClientInfo*, Subscriber>>
+        subscribers_;
+    uint64_t demand_revision_ = 0;
+    bool topology_changed_ = false;
+    std::condition_variable demand_changed_;
+    // Serializes graph generations without holding the data queue mutex.
+    std::mutex graph_mutex_;
+    ConnectionGraph graph_;
+    uint64_t graph_revision_ = 0;
+    std::shared_ptr<const std::string> graph_snapshot_;
+
+    static const char* kSubprotocolList[];
+    mg_websocket_subprotocols subprotocols_{};
+
+    // Call with mutex_ held. Socket I/O runs only in the client's sender.
+    void Enqueue(ClientInfo& client, Frame frame);
+    void EnqueueRequestError(ClientInfo& client, const nlohmann::json& request,
+                             const char* message);
+    void MarkClientClosing(ClientInfo& client);
+    const char* AddSubscription(
+        ClientInfo& client, ChannelId channel, SubscriptionId id,
+        const SubscriptionOptions& options);
+    void RemoveSubscriber(ClientInfo& client, ChannelId channel);
+    void NotifyDemandChange();
+    std::shared_ptr<const std::string> GraphSnapshot(
+        const ConnectionGraph& graph);
+    void DropQueuedGraph(ClientInfo& client);
+    void DropUnsubscribedFrames(ClientInfo& client);
+    bool DropLatestFrame(ClientInfo& client, SubscriptionId id);
+    void HandleSubscriptions(ClientInfo& client, const nlohmann::json& request,
+                             bool subscribe);
+    void HandleGraphSubscription(ClientInfo& client,
+                                 const nlohmann::json& request, bool subscribe);
+    void BroadcastTextLocked(std::string text);
+    std::shared_ptr<const InitialFrames> GetInitialFramesLocked();
+    void SendLoop(mg_connection* conn, ClientInfo& client);
+    void RequestLoop(RequestQueue& requests, bool poll_control);
+    void CancelRequests(RequestQueue& requests, ClientId client);
+    void SendReplyLocked(ClientId client,
+                         std::shared_ptr<const std::string> message,
+                         bool binary = false);
+    void QueueRequest(ClientInfo& client, nlohmann::json message,
+                      std::string binary, size_t cost);
+    bool AcceptConnection(const mg_connection* conn) const;
+    bool CloseWithReply(const mg_connection* conn, std::string payload);
+    void OnReady(mg_connection* conn);
+    void OnClose(const mg_connection* conn);
+    bool OnData(mg_connection* conn, int bits, const char* data,
+                size_t data_len);
+    bool OnMessage(mg_connection* conn, int opcode, const char* data,
+                   size_t data_len, std::string& assembled);
+
+    static int ConnectCallback(const mg_connection* conn, void* user_data);
+    static void ReadyCallback(mg_connection* conn, void* user_data);
+    static int DataCallback(mg_connection* conn, int bits, char* data,
+                            size_t data_len, void* user_data);
+    static void CloseCallback(const mg_connection* conn, void* user_data);
+};
+
+}  // namespace bridge
+}  // namespace tools
+}  // namespace autolink

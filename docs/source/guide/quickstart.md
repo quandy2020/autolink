@@ -147,16 +147,16 @@ python3 py_talker.py
 
 冒烟：`./scripts/cli_e2e_smoke.sh build`。
 
-## 12. Foxglove 可视化
+## 12. 实时 WebSocket 调试
 
-有 Writer 在跑时启动 bridge，用 Foxglove Studio 连 `ws://127.0.0.1:8765`：
+有 Writer 在跑时启动 bridge，用调试客户端连接 `ws://127.0.0.1:8765`：
 
 ```bash
 autolink_bridge
 # 或: autolink bridge --port 8765
 ```
 
-完整选项与协议说明见 [Foxglove Bridge](../tools/bridge.md)。
+完整选项与协议说明见 [Autolink WebSocket Bridge](../tools/bridge.md)。
 
 ## 13. 下一步
 
@@ -164,6 +164,6 @@ autolink_bridge
 |---|---|
 | 接口写法 | [C++ API](../api/cpp.md) · [Python API](../api/python.md) |
 | 命令行 | [CLI](../tools/cli.md) |
-| Studio 桥接 | [Foxglove Bridge](../tools/bridge.md) |
+| WebSocket 桥接 | [Autolink WebSocket Bridge](../tools/bridge.md) |
 | 调度绑核 | [调度器](scheduler.md) |
 | 排障 | [FAQ](../faq.md) |

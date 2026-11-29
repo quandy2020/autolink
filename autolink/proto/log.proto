@@ -1,0 +1,16 @@
+syntax = "proto3";
+
+package autolink.proto;
+
+message Log {
+  message Timestamp {
+    int64 sec = 1;
+    uint32 nsec = 2;
+  }
+
+  Timestamp timestamp = 1;
+  // Severity values 2, 3, 4 and 5 represent info, warning, error and fatal.
+  uint32 level = 2;
+  string message = 3;
+  string name = 4;
+}

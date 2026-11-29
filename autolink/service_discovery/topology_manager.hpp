@@ -17,6 +17,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -84,6 +85,10 @@ public:
      * @brief Remove the observe function connect to `change_signal_` by `conn`
      */
     void RemoveChangeListener(const ChangeConnection& conn);
+
+    std::size_t ServiceDescriptorLimit() const {
+        return backend_ ? backend_->ServiceDescriptorLimit() : 0;
+    }
 
     /**
      * @brief Get shared_ptr for NodeManager

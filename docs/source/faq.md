@@ -53,11 +53,11 @@ export PYTHONPATH=$PWD/build/python
 
 完整命令见 [CLI](tools/cli.md)；冒烟：`./scripts/cli_e2e_smoke.sh build`。
 
-## Foxglove Studio 连不上 / 看不到消息？
+## WebSocket Bridge 连不上或看不到消息？
 
-1. bridge 已启动：`autolink_bridge` 或 `autolink bridge`，默认 `ws://<host>:8765`  
-2. Studio 选 **Foxglove WebSocket**（不是普通 Raw WebSocket）  
-3. 拓扑上已有 Writer：`autolink channel list -v`；bridge 日志应有 `Advertised channel`  
-4. 勾选 Topic 后才会建 Reader；protobuf 模式需要 Writer 带 `proto_desc`  
+1. 用 `autolink_bridge` 或 `autolink bridge` 启动服务。默认地址是 `ws://127.0.0.1:8765/`。
+2. 客户端握手需指定 `autolink.websocket.v1`。跨机连接需显式配置监听地址。
+3. 用 `autolink channel list -v` 检查 Writer 在线，并确认话题符合白名单且有可用的 Protobuf 描述符。
+4. Bridge 只为已订阅的业务话题创建 Reader。
 
-详见 [Foxglove Bridge](tools/bridge.md)。
+详见 [Autolink WebSocket Bridge](tools/bridge.md)。

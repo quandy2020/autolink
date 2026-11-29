@@ -12,46 +12,44 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-file(GLOB _cli CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cli/*.cpp")
-file(GLOB_RECURSE _libs CONFIGURE_DEPENDS
-  "${CMAKE_CURRENT_SOURCE_DIR}/recorder/*.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/monitor/*.cpp"
-  "${CMAKE_CURRENT_SOURCE_DIR}/bridge/*.cpp")
-list(FILTER _libs EXCLUDE REGEX "/(main|bridge_main)\\.cpp$")
-
-autocmake_binary(autolink_cli
-  SOURCES main.cpp ${_cli} ${_libs}
-  DEPENDENCIES autolink)
-set_target_properties(autolink_cli PROPERTIES OUTPUT_NAME autolink)
-target_include_directories(autolink_cli BEFORE PRIVATE
-  "${AUTOLINK_ROOT_DIR}"
-  "${AUTOLINK_ROOT_DIR}/thirdparty/CLI11/include")
-target_link_libraries(autolink_cli PRIVATE
-  pugixml::pugixml
-  civetweb
-  nlohmann_json::nlohmann_json)
-
-find_package(Curses REQUIRED)
-if(TARGET Curses::Curses)
-  target_link_libraries(autolink_cli PRIVATE Curses::Curses)
-else()
-  target_include_directories(autolink_cli PRIVATE ${CURSES_INCLUDE_DIR})
-  target_link_libraries(autolink_cli PRIVATE ${CURSES_LIBRARIES})
-endif()
-
 file(GLOB _bridge_srcs CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/bridge/*.cpp")
 list(FILTER _bridge_srcs EXCLUDE REGEX "/bridge_main\\.cpp$")
 list(APPEND _bridge_srcs
-  "${CMAKE_CURRENT_SOURCE_DIR}/cli/proto_json.cpp")
+  "${CMAKE_CURRENT_SOURCE_DIR}/cli/proto_json.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cli/cmd_bridge.cpp")
+
+add_library(autolink_websocket_bridge STATIC ${_bridge_srcs})
+target_include_directories(autolink_websocket_bridge BEFORE PUBLIC
+  "${AUTOLINK_ROOT_DIR}/thirdparty/CLI11/include")
+target_link_libraries(autolink_websocket_bridge
+  PUBLIC autolink
+  PRIVATE civetweb nlohmann_json::nlohmann_json)
 
 autocmake_binary(autolink_bridge
-  SOURCES bridge/bridge_main.cpp ${_bridge_srcs}
-  DEPENDENCIES autolink)
-set_target_properties(autolink_bridge PROPERTIES OUTPUT_NAME autolink_bridge)
-target_include_directories(autolink_bridge BEFORE PRIVATE
-  "${AUTOLINK_ROOT_DIR}"
-  "${AUTOLINK_ROOT_DIR}/thirdparty/CLI11/include")
-target_link_libraries(autolink_bridge PRIVATE
-  civetweb
-  nlohmann_json::nlohmann_json)
+  SOURCES bridge/bridge_main.cpp
+  DEPENDENCIES autolink_websocket_bridge)
+
+if(AUTOLINK_BUILD_CLI)
+  file(GLOB _cli CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cli/*.cpp")
+  list(FILTER _cli EXCLUDE REGEX "/(cmd_bridge|proto_json)\\.cpp$")
+  file(GLOB_RECURSE _libs CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/recorder/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/monitor/*.cpp")
+  list(FILTER _libs EXCLUDE REGEX "/main\\.cpp$")
+
+  autocmake_binary(autolink_cli
+    SOURCES main.cpp ${_cli} ${_libs}
+    DEPENDENCIES autolink_websocket_bridge)
+  set_target_properties(autolink_cli PROPERTIES OUTPUT_NAME autolink)
+  target_link_libraries(autolink_cli PRIVATE
+    pugixml::pugixml nlohmann_json::nlohmann_json)
+
+  find_package(Curses REQUIRED)
+  if(TARGET Curses::Curses)
+    target_link_libraries(autolink_cli PRIVATE Curses::Curses)
+  else()
+    target_include_directories(autolink_cli PRIVATE ${CURSES_INCLUDE_DIR})
+    target_link_libraries(autolink_cli PRIVATE ${CURSES_LIBRARIES})
+  endif()
+endif()

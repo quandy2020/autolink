@@ -150,22 +150,57 @@ cc_library(
 )
 
 # Embedded HTTP/WebSocket (git submodule → thirdparty/civetweb).
+config_setting(
+    name = "bridge_tls_enabled",
+    define_values = {"autolink_bridge_tls": "true"},
+)
+
+genrule(
+    name = "bridge_civetweb_source",
+    srcs = [
+        "autolink/tools/bridge/civetweb_frame_limit.patch",
+        "thirdparty/civetweb/src/civetweb.c",
+    ],
+    outs = ["generated/bridge/civetweb.c"],
+    cmd = "sh '$(location scripts/prepare_bridge_civetweb.sh)' " +
+          "'$(location thirdparty/civetweb/src/civetweb.c)' " +
+          "'$(location autolink/tools/bridge/civetweb_frame_limit.patch)' '$@'",
+    tools = ["scripts/prepare_bridge_civetweb.sh"],
+)
+
 cc_library(
     name = "civetweb",
-    srcs = ["thirdparty/civetweb/src/civetweb.c"],
+    srcs = [":bridge_civetweb_source"],
     hdrs = [
+        "autolink/tools/bridge/websocket_limits.h",
+        "autolink/tools/bridge/websocket_transport.h",
         "thirdparty/civetweb/include/civetweb.h",
         "thirdparty/civetweb/include/CivetServer.h",
     ],
-    includes = ["thirdparty/civetweb/include"],
+    textual_hdrs = glob(["thirdparty/civetweb/src/*.inl"]),
+    includes = [
+        "autolink/tools/bridge",
+        "thirdparty/civetweb/include",
+        "thirdparty/civetweb/src",
+    ],
     defines = [
         "USE_WEBSOCKET",
-        "NO_SSL",
         "NO_CGI",
         "NO_CACHING",
-    ],
+    ] + select({
+        ":bridge_tls_enabled": ["AUTOLINK_BRIDGE_WITH_TLS"],
+        "//conditions:default": [],
+    }),
+    local_defines = select({
+        ":bridge_tls_enabled": ["NO_SSL_DL"],
+        "//conditions:default": ["NO_SSL"],
+    }),
     linkopts = select({
         "@platforms//os:linux": ["-ldl", "-lpthread"],
+        "//conditions:default": [],
+    }),
+    deps = select({
+        ":bridge_tls_enabled": ["//tools/bazel:openssl"],
         "//conditions:default": [],
     }),
 )
@@ -181,21 +216,24 @@ cc_library(
     deps = [":autolink"],
 )
 
-# Foxglove WebSocket bridge (civetweb + topology RawMessage readers).
+# Autolink WebSocket bridge (CivetWeb and topology readers).
 cc_library(
-    name = "foxglove_bridge",
+    name = "websocket_bridge",
     srcs = glob(
         ["autolink/tools/bridge/*.cpp"],
         exclude = ["autolink/tools/bridge/bridge_main.cpp"],
     ) + [
+        "autolink/tools/cli/cmd_bridge.cpp",
         "autolink/tools/cli/proto_json.cpp",
     ],
     hdrs = glob(["autolink/tools/bridge/*.hpp"]) + [
+        "autolink/tools/cli/cmd_bridge.hpp",
         "autolink/tools/cli/proto_json.hpp",
     ],
     deps = [
         ":autolink",
         ":civetweb",
+        ":cli11",
         ":nlohmann_json",
     ],
 )
@@ -226,20 +264,21 @@ cc_binary(
             "autolink/tools/recorder/**/*.hpp",
             "autolink/tools/monitor/**/*.cpp",
             "autolink/tools/monitor/**/*.hpp",
-            "autolink/tools/bridge/**/*.cpp",
-            "autolink/tools/bridge/**/*.hpp",
         ],
         exclude = [
             "**/main.cpp",
-            "**/bridge_main.cpp",
+            "autolink/tools/cli/cmd_bridge.cpp",
+            "autolink/tools/cli/cmd_bridge.hpp",
+            "autolink/tools/cli/proto_json.cpp",
+            "autolink/tools/cli/proto_json.hpp",
         ],
     ),
     deps = [
         ":autolink",
-        ":civetweb",
         ":cli11",
         ":nlohmann_json",
         ":pugixml",
+        ":websocket_bridge",
         "//tools/bazel:curses",
     ],
 )
@@ -249,6 +288,6 @@ cc_binary(
     srcs = ["autolink/tools/bridge/bridge_main.cpp"],
     deps = [
         ":cli11",
-        ":foxglove_bridge",
+        ":websocket_bridge",
     ],
 )

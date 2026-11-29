@@ -8,11 +8,10 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
-#include <sstream>
 
 #include "autolink/autolink.hpp"
 #include "autolink/common/global_data.hpp"
-#include "autolink/message/raw_message.hpp"
+#include "autolink/proto/log.pb.h"
 #include "autolink/proto/role_attributes.pb.h"
 #include "autolink/state.hpp"
 
@@ -20,15 +19,14 @@ namespace autolink {
 namespace logger {
 namespace {
 
-constexpr char kRosoutChannel[] = "/rosout";
-constexpr char kLogMessageType[] = "foxglove.Log";
+constexpr char kRosoutChannel[] = "/autolink/rosout";
 
 std::mutex g_mutex;
 std::shared_ptr<Node> g_node;
-std::shared_ptr<Writer<message::RawMessage>> g_writer;
+std::shared_ptr<Writer<proto::Log>> g_writer;
 std::atomic<bool> g_busy{false};
 
-int FoxgloveLevel(int severity_level) {
+uint32_t LogLevel(int severity_level) {
   // AsyncLogger maps F/E/W/I -> 3/2/1/0
   switch (severity_level) {
     case 0:
@@ -42,34 +40,6 @@ int FoxgloveLevel(int severity_level) {
     default:
       return 2;
   }
-}
-
-std::string EscapeJson(const std::string& input) {
-  std::string out;
-  out.reserve(input.size() + 8);
-  for (const char ch : input) {
-    switch (ch) {
-      case '\\':
-        out += "\\\\";
-        break;
-      case '"':
-        out += "\\\"";
-        break;
-      case '\n':
-        out += "\\n";
-        break;
-      case '\r':
-        out += "\\r";
-        break;
-      case '\t':
-        out += "\\t";
-        break;
-      default:
-        out += ch;
-        break;
-    }
-  }
-  return out;
 }
 
 bool EnsureWriterLocked() {
@@ -90,9 +60,8 @@ bool EnsureWriterLocked() {
   }
   proto::RoleAttributes attr;
   attr.set_channel_name(kRosoutChannel);
-  attr.set_message_type(kLogMessageType);
   attr.mutable_qos_profile()->set_depth(50);
-  g_writer = g_node->CreateWriter<message::RawMessage>(attr);
+  g_writer = g_node->CreateWriter<proto::Log>(attr);
   return g_writer != nullptr;
 }
 
@@ -107,7 +76,7 @@ void BroadcastLogToRosout(int severity_level, const std::string& module_name,
     return;
   }
 
-  std::shared_ptr<Writer<message::RawMessage>> writer;
+  std::shared_ptr<Writer<proto::Log>> writer;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!EnsureWriterLocked()) {
@@ -117,21 +86,21 @@ void BroadcastLogToRosout(int severity_level, const std::string& module_name,
     writer = g_writer;
   }
 
-  const auto now = std::chrono::system_clock::now().time_since_epoch();
-  const auto ns =
-      std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
-  const int64_t sec =
-      timestamp_sec > 0 ? timestamp_sec : (ns / 1000000000LL);
-  const int64_t nsec = ns % 1000000000LL;
-
-  std::ostringstream json;
-  json << "{\"timestamp\":{\"sec\":" << sec << ",\"nsec\":" << nsec
-       << "},\"level\":" << FoxgloveLevel(severity_level) << ",\"message\":\""
-       << EscapeJson(message) << "\",\"name\":\""
-       << EscapeJson(module_name.empty() ? "autolink" : module_name) << "\"}";
-
-  auto raw = std::make_shared<message::RawMessage>(json.str());
-  writer->Write(raw);
+  auto log = std::make_shared<proto::Log>();
+  auto* timestamp = log->mutable_timestamp();
+  if (timestamp_sec > 0) {
+    timestamp->set_sec(timestamp_sec);
+  } else {
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    const auto sec = std::chrono::floor<std::chrono::seconds>(now);
+    timestamp->set_sec(sec.count());
+    timestamp->set_nsec(static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now - sec).count()));
+  }
+  log->set_level(LogLevel(severity_level));
+  log->set_message(message);
+  log->set_name(module_name.empty() ? "autolink" : module_name);
+  writer->Write(log);
   g_busy.store(false);
 }
 

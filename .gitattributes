@@ -1,0 +1,2 @@
+# Unified diff context starts with a space, including on otherwise empty lines.
+autolink/tools/bridge/civetweb_frame_limit.patch whitespace=-space-before-tab,-blank-at-eol

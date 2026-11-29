@@ -30,5 +30,5 @@ nav:
       - Python: api/python.md
   - 工具:
       - CLI: tools/cli.md
-      - Foxglove Bridge: tools/bridge.md
+      - Autolink WebSocket Bridge: tools/bridge.md
   - 常见问题: faq.md

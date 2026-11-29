@@ -17,6 +17,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <list>
 #include <memory>
@@ -171,27 +172,27 @@ class Slot
 public:
     using Callback = std::function<void(Args...)>;
     Slot(const Slot& another)
-        : cb_(another.cb_), connected_(another.connected_) {}
+        : cb_(another.cb_), connected_(another.connected()) {}
     explicit Slot(const Callback& cb, bool connected = true)
         : cb_(cb), connected_(connected) {}
     virtual ~Slot() {}
 
     void operator()(Args... args) {
-        if (connected_ && cb_) {
+        if (connected() && cb_) {
             cb_(args...);
         }
     }
 
     void Disconnect() {
-        connected_ = false;
+        connected_.store(false);
     }
     bool connected() const {
-        return connected_;
+        return connected_.load();
     }
 
 private:
     Callback cb_;
-    bool connected_ = true;
+    std::atomic<bool> connected_{true};
 };
 
 }  // namespace base

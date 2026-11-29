@@ -50,6 +50,11 @@ void ServiceManager::GetClients(const std::string& service_name,
     clients_.Search(key, clients);
 }
 
+void ServiceManager::GetClients(RoleAttrVec* clients) {
+    RETURN_IF_NULL(clients);
+    clients_.GetAllRoles(clients);
+}
+
 void ServiceManager::RepublishLocalRoles() {
     RoleAttrVec servers;
     RoleAttrVec clients;
@@ -100,7 +105,7 @@ void ServiceManager::OnTopoModuleLeave(const std::string& host_name,
     std::vector<RolePtr> servers_to_remove;
     servers_.Search(attr, &servers_to_remove);
     for (auto& server : servers_to_remove) {
-        servers_.Remove(server->attributes().service_id());
+        servers_.Remove(server->attributes().service_id(), server);
     }
 
     std::vector<RolePtr> clients_to_remove;
@@ -136,7 +141,8 @@ void ServiceManager::DisposeJoin(const ChangeMsg& msg) {
 void ServiceManager::DisposeLeave(const ChangeMsg& msg) {
     if (msg.role_type() == RoleType::ROLE_SERVER) {
         auto role = std::make_shared<RoleServer>(msg.role_attr());
-        servers_.Remove(role->attributes().service_id());
+        // A retired instance must not erase its replacement's registration.
+        servers_.Remove(role->attributes().service_id(), role);
     } else {
         auto role = std::make_shared<RoleClient>(msg.role_attr());
         clients_.Remove(role->attributes().service_id(), role);

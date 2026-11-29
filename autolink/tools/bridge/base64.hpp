@@ -6,14 +6,14 @@
 
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace autolink {
 namespace tools {
-namespace foxglove {
+namespace bridge {
 
 std::string Base64Encode(std::string_view input);
+bool Base64Decode(std::string_view input, std::string* output);
 
-}  // namespace foxglove
+}  // namespace bridge
 }  // namespace tools
 }  // namespace autolink
