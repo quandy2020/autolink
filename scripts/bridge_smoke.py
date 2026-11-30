@@ -176,13 +176,25 @@ async def check_controls(ws, info, channel, args, echo_socket):
             assert {item["name"] for item in batch["parameters"]} == {args.parameter, other_parameter}
             await command(ws, "subscribeParameterUpdates", "status", parameterNames=[17])
             names = sorted([args.parameter, other_parameter])
+            expected_updates = [{"name": other_parameter, "value": False}]
+            large_parameter = getattr(args, "large_parameter", None)
+            if large_parameter:
+                mixed = await command(ws, "getParameters", "parameterValues",
+                                      parameterNames=[args.parameter, large_parameter])
+                oversized = {"name": large_parameter, "value": None,
+                             "error": "Parameter value exceeds the bridge response limit"}
+                assert mixed["partial"] and initial in mixed["parameters"]
+                assert oversized in mixed["parameters"]
+                names = sorted([*names, large_parameter])
+                expected_updates.append(oversized)
             expanded = await command(ws, "subscribeParameterUpdates", "parameterSubscriptions",
                                      parameterNames=[])
             assert not expanded["partial"] and expanded["parameterNames"] == names
             notification = await receive(ws, lambda value: operation("parameterValues")(value)
                                          and "id" not in value)
             # Expanding the selection must keep the original watch's last value.
-            assert notification["parameters"] == [{"name": other_parameter, "value": False}]
+            assert len(notification["parameters"]) == len(expected_updates)
+            assert all(item in notification["parameters"] for item in expected_updates)
         if args.set_value is not None:
             change = dict(initial, value=json.loads(args.set_value))
             try:
@@ -355,6 +367,27 @@ def websocket_options(args):
     if args.tls_ca:
         options["ssl"] = ssl.create_default_context(cafile=args.tls_ca)
     return options
+
+
+async def check_client_limit(args):
+    options = websocket_options(args)
+    async with websockets.connect(args.url, **options) as first:
+        await receive(first, operation("serverInfo"))
+        async with websockets.connect(args.url, **options) as second:
+            await receive(second, operation("serverInfo"))
+            await expect_handshake_denied(args.url, **options)
+            assert (await command(first, "getDiagnostics", "diagnostics"))["activeClients"] == 2
+
+        async def wait_for_released_slot():
+            while True:
+                try:
+                    async with websockets.connect(args.url, **options) as replacement:
+                        await receive(replacement, operation("serverInfo"))
+                        return
+                except InvalidHandshake:
+                    await asyncio.sleep(0.02)
+
+        await asyncio.wait_for(wait_for_released_slot(), timeout=3)
 
 
 async def measure_topic_client(args, index):
@@ -1080,11 +1113,18 @@ async def check_control_round_robin(args):
         websockets.connect(args.url, **websocket_options(args)) as busy,
         websockets.connect(args.url, **websocket_options(args)) as peer,
     ):
+        publisher = await command(
+            busy, "advertise", "clientAdvertiseResult", channelId=83,
+            topic=args.publish_topic, schemaName="autolink.examples.Chatter",
+            encoding="protobuf")
+        assert publisher["ok"]
         for index in range(6):
             await busy.send(json.dumps({
                 "op": "callService", "id": f"schedule-{index}", "service": args.service,
                 "value": {"label": "bridge-scheduling-probe", "requestKey": str(index)},
             }))
+        # Six slow RPCs ahead of this sample make its 1ms queue deadline expire.
+        await busy.send(struct.pack("<BIII", 4, 83, 604, 1))
 
         async def wait_for_backlog():
             while True:
@@ -1117,6 +1157,10 @@ async def check_control_round_robin(args):
                                       and str(value.get("id", "")).startswith("schedule-")))
             assert response["op"] == "serviceCallResponse", response
             assert response["id"] == f"schedule-{index}", response
+        expired = await receive(busy, lambda value: operation("status")(value)
+                                and value.get("id") == 604)
+        assert expired["channelId"] == 83
+        assert expired["message"] == "Bridge request expired before execution"
 
 
 async def check_graph_backpressure(args):
@@ -1174,8 +1218,10 @@ async def check_graph_backpressure(args):
                     "offset": 0, "length": 8 * 1024 * 1024,
                 }))
                 await asyncio.wait_for(wait_for_send(), timeout=2)
+                for request_id in range(40):
+                    await slow.send(json.dumps({"op": "getDiagnostics", "id": request_id}))
                 await slow.send(json.dumps({
-                    "op": "subscribe", "subscriptions": [
+                    "op": "subscribe", "id": "slow-subscribe", "subscriptions": [
                         {"id": 63, "channelId": channel_id, "latestOnly": True},
                     ],
                 }))
@@ -1198,6 +1244,12 @@ async def check_graph_backpressure(args):
                                   and value and value[0] == 4)
             assert struct.unpack_from("<BIBI", asset) == (4, 596, 0, 0)
             assert len(asset) == 10 + 8 * 1024 * 1024
+            first = await receive(slow, lambda value: topic_frame(value)
+                                  or (operation("subscribeResult")(value)
+                                      and value.get("id") == "slow-subscribe"))
+            assert operation("subscribeResult")(first) and first["ok"], (
+                "control burst let a new subscription's data overtake its acknowledgment"
+            )
             latest = await receive(slow, operation("connectionGraphUpdate"))
             assert latest["snapshot"] and latest["revision"] >= removed["revision"]
             assert not any(row["name"] == topic and row["publisherIds"]
@@ -1205,6 +1257,8 @@ async def check_graph_backpressure(args):
             latest_clock = await receive(slow, clock_frame)
             assert struct.unpack_from("<Q", latest_clock, 1)[0] >= struct.unpack_from(
                 "<Q", observed_clock, 1)[0]
+            sample = await receive(slow, topic_frame)
+            assert struct.unpack_from("<I", sample, 1)[0] == 63
             diagnostics = await command(slow, "getDiagnostics", "diagnostics")
             assert diagnostics["graphFramesCoalesced"] >= 1
             assert diagnostics["clockFramesCoalesced"] >= 2
@@ -1310,12 +1364,14 @@ async def run_fixture(build_dir, tls_certificate, tls_ca, bridge_executable=None
                     "--service-whitelist", re.escape(prefix) + "/convert",
                     "--call-service-whitelist", re.escape(prefix) + "/convert",
                     "--client-topic-whitelist", re.escape(prefix) + "/(incoming|incoming_aux|uploaded|raw)",
-                    "--parameter-whitelist", re.escape(prefix) + "/(fixture_value|remove_service|fixture_precision)",
+                    "--parameter-whitelist",
+                    re.escape(prefix) + "/(fixture_value|fixture_large|remove_service|fixture_precision)",
                     "--allow-parameter-write", "--asset-root", str(asset_root),
                     "--asset-uri-allowlist", r"asset://allowed[.]bin",
                     "--asset-uri-allowlist", r"package://fixture_package/meshes/.*[.]bin",
                     "--auth-token-file", str(token), "--allowed-origin", origin,
-                    "--publish-time", "--send-buffer-limit", str(send_limit),
+                    "--publish-time", "--prioritize-control",
+                    "--send-buffer-limit", str(send_limit),
                     "--send-timeout-ms", "4000",
                 ]
                 if tls_certificate:
@@ -1332,6 +1388,7 @@ async def run_fixture(build_dir, tls_certificate, tls_ca, bridge_executable=None
                     request=json.dumps({"requestKey": "73", "label": "fixture"}),
                     expect_response=json.dumps({"copiedKey": "73", "echoedLabel": "Zml4dHVyZQ=="}),
                     parameter=prefix + "/fixture_value", set_value="12",
+                    large_parameter=prefix + "/fixture_large",
                     remove_service_parameter=prefix + "/remove_service",
                     asset=("asset://allowed.bin", asset), asset_denied="asset://excluded.bin",
                     package_asset=("package://fixture_package/meshes/model.bin", package_asset),
@@ -1356,8 +1413,8 @@ async def run_fixture(build_dir, tls_certificate, tls_ca, bridge_executable=None
                     "--encoding", "json", "--topic-whitelist", re.escape(prefix) + "/(version_.*|raw)",
                     "--allow-raw-topics", "--capability", "rawTopics",
                     "--auth-token-file", str(token), "--allowed-origin", origin,
-                    "--prioritize-control",
                     "--send-timeout-ms", "1500",
+                    "--max-clients", "2",
                     "--capability", "parameters", "--allow-parameter-write",
                     "--parameter-whitelist", re.escape(args.parameter),
                 ]
@@ -1368,6 +1425,7 @@ async def run_fixture(build_dir, tls_certificate, tls_ca, bridge_executable=None
                     await wait_ready(json_server, json_log, "Autolink bridge listening on")
                     json_args = argparse.Namespace(
                         **dict(vars(args), url=f"{scheme}://127.0.0.1:{json_port}/"))
+                    await check_client_limit(json_args)
                     await asyncio.wait_for(check_json_schemas(json_args, prefix), timeout=15)
                     await check_raw_topic(json_args, prefix)
                 await check_fixture_departure(args, publisher)

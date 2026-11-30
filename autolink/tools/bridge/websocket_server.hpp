@@ -72,6 +72,7 @@ private:
         uint64_t timestamp_ns = 0;
         FrameKind kind = FrameKind::Text;
         uint64_t enqueue_sequence = 0;
+        uint64_t requires_controls_before = 0;
 
         bool IsData() const {
             return subscription.has_value() || kind == FrameKind::Clock;
@@ -168,6 +169,7 @@ private:
         bool latest_only = false;
         bool protobuf_alternative = false;
         uint32_t max_payload_bytes = 0;
+        uint64_t requires_controls_before = 0;
         std::chrono::steady_clock::time_point next_delivery =
             std::chrono::steady_clock::time_point::min();
     };
@@ -177,6 +179,7 @@ private:
         std::optional<bool> latest_only;
         bool protobuf_alternative = false;
         std::optional<uint32_t> max_payload_bytes;
+        uint64_t requires_controls_before = 0;
     };
 
     struct Request {
@@ -271,6 +274,7 @@ private:
     void QueueRequest(ClientInfo& client, nlohmann::json message,
                       std::string binary, size_t cost);
     bool AcceptConnection(const mg_connection* conn) const;
+    bool HasConnectionSlotLocked() const;
     bool CloseWithReply(const mg_connection* conn, std::string payload);
     void OnReady(mg_connection* conn);
     void OnClose(const mg_connection* conn);

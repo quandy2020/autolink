@@ -36,6 +36,7 @@ enum class ClientOpcode : uint8_t {
     MESSAGE_DATA = 1,
     SERVICE_CALL_REQUEST = 2,
     ACKNOWLEDGED_MESSAGE_DATA = 3,
+    TIMED_MESSAGE_DATA = 4,
 };
 
 struct ChannelWithoutId {
@@ -96,6 +97,7 @@ struct BridgeOptions {
     unsigned send_timeout_ms = 2000;
     bool prioritize_control = false;
     unsigned num_threads = 4;
+    unsigned max_clients = 0;
     bool connection_graph = true;
 };
 

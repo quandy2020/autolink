@@ -132,6 +132,8 @@ int main(int argc, char** argv) {
 
     autolink::ParameterServer parameters(node);
     parameters.SetParameter(autolink::Parameter("fixture_value", 7));
+    parameters.SetParameter(
+        autolink::Parameter("fixture_large", std::string(300 * 1024, 'x')));
     parameters.SetParameter(autolink::Parameter("remove_service", false));
     parameters.SetParameter(autolink::Parameter("hidden_value", 99));
     std::cout << "Bridge fixture ready\n" << std::flush;

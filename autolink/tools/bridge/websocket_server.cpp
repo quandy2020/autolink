@@ -30,6 +30,7 @@ constexpr uint32_t kMaxSubscriptionIntervalMs = 60'000;
 constexpr size_t kMaxControlRequest = AUTOLINK_BRIDGE_WS_TEXT_LIMIT;
 constexpr size_t kMaxBinaryRequest = AUTOLINK_BRIDGE_WS_BINARY_LIMIT;
 constexpr size_t kRequestBufferLimit = 32 * 1024 * 1024;
+constexpr uint32_t kMaxRequestQueueMs = 3000;
 constexpr size_t kAssetRequestsPerClient = 4;
 constexpr size_t kAssetRequestLimit = 16;
 constexpr auto kShutdownCloseGrace = std::chrono::milliseconds(250);
@@ -273,6 +274,10 @@ bool WebSocketServer::Start() {
     }
     if (options_.send_buffer_limit < 1024 || options_.num_threads == 0 ||
         options_.num_threads > 64) {
+        return false;
+    }
+    if (options_.max_clients > options_.num_threads) {
+        LOG(ERROR) << "WebSocket client limit exceeds the worker thread count";
         return false;
     }
     if (options_.send_timeout_ms < BridgeOptions::kMinSendTimeoutMs ||
@@ -793,9 +798,11 @@ bool WebSocketServer::BroadcastMessage(
         if (rate_limited) {
             subscription.next_delivery = *now + subscription.interval;
         }
-        Enqueue(*client, {payload, subscription.id, timestamp_ns,
-                          subscription.latest_only ? FrameKind::LatestTopic
-                                                   : FrameKind::Text});
+        Frame frame{payload, subscription.id, timestamp_ns,
+                    subscription.latest_only ? FrameKind::LatestTopic
+                                             : FrameKind::Text};
+        frame.requires_controls_before = subscription.requires_controls_before;
+        Enqueue(*client, std::move(frame));
     }
     // The JSON send rechecks demand when encoding goes ahead.
     if (protobuf_alternative && !json_ready) {
@@ -895,8 +902,15 @@ void WebSocketServer::SendLoop(mg_connection* conn, ClientInfo& client) {
             bool take_data = !control_pending;
             if (data_front && control_pending) {
                 if (options_.prioritize_control) {
-                    take_data = control_burst >= kMaxControlBurst;
-                    control_burst = take_data ? 0 : control_burst + 1;
+                    take_data =
+                        control_burst >= kMaxControlBurst &&
+                        client.control_frames.front().enqueue_sequence >=
+                            data_front->requires_controls_before;
+                    if (take_data) {
+                        control_burst = 0;
+                    } else if (control_burst < kMaxControlBurst) {
+                        ++control_burst;
+                    }
                 } else {
                     take_data = data_front->enqueue_sequence <
                                 client.control_frames.front().enqueue_sequence;
@@ -981,6 +995,7 @@ WebSocketServer::GetInitialFramesLocked() {
     if (backend_ && !options_.client_topic_whitelist.empty()) {
         capabilities.push_back("clientPublish");
         capabilities.push_back("clientPublishAck");
+        capabilities.push_back("clientPublishDeadline");
         capabilities.push_back("clientPublishSchema");
         if (options_.allow_raw_publish) {
             capabilities.push_back("clientPublishRaw");
@@ -1034,9 +1049,14 @@ WebSocketServer::GetInitialFramesLocked() {
     return initial_frames_;
 }
 
+bool WebSocketServer::HasConnectionSlotLocked() const {
+    return running_ &&
+           (options_.max_clients == 0 || clients_.size() < options_.max_clients);
+}
+
 void WebSocketServer::OnReady(mg_connection* conn) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!running_) {
+    if (!HasConnectionSlotLocked()) {
         autolink_bridge_reject_ready(conn);
         return;
     }
@@ -1174,9 +1194,11 @@ bool WebSocketServer::OnMessage(mg_connection* conn, int opcode,
             return reject("Expected a binary message opcode");
         }
         size_t offset;
-        switch (static_cast<ClientOpcode>(data[0])) {
+        const auto operation = static_cast<ClientOpcode>(data[0]);
+        switch (operation) {
             case ClientOpcode::MESSAGE_DATA:
             case ClientOpcode::ACKNOWLEDGED_MESSAGE_DATA:
+            case ClientOpcode::TIMED_MESSAGE_DATA:
                 if (data_len < 5) {
                     return reject("Incomplete binary publication header");
                 }
@@ -1184,14 +1206,21 @@ bool WebSocketServer::OnMessage(mg_connection* conn, int opcode,
                            {"binaryPublication", true},
                            {"channelId", ReadUint32LE(data + 1)}};
                 offset = 5;
-                if (data[0] == static_cast<char>(
-                                   ClientOpcode::ACKNOWLEDGED_MESSAGE_DATA)) {
+                if (operation != ClientOpcode::MESSAGE_DATA) {
                     constexpr size_t request_id_size = 4;
                     if (data_len < offset + request_id_size) {
                         return reject("Incomplete publication request ID");
                     }
                     request["id"] = ReadUint32LE(data + offset);
                     offset += request_id_size;
+                }
+                if (operation == ClientOpcode::TIMED_MESSAGE_DATA) {
+                    constexpr size_t queue_ms_size = 4;
+                    if (data_len < offset + queue_ms_size) {
+                        return reject("Incomplete publication queue deadline");
+                    }
+                    request["maxQueueMs"] = ReadUint32LE(data + offset);
+                    offset += queue_ms_size;
                 }
                 if (!backend_ || options_.client_topic_whitelist.empty()) {
                     return reject("Client publishing is disabled");
@@ -1442,7 +1471,8 @@ const char* WebSocketServer::AddSubscription(
                    options.interval.value_or(std::chrono::milliseconds::zero()),
                    options.latest_only.value_or(false),
                    options.protobuf_alternative,
-                   options.max_payload_bytes.value_or(0)});
+                   options.max_payload_bytes.value_or(0),
+                   options.requires_controls_before});
     if (first) {
         NotifyDemandChange();
     }
@@ -1529,6 +1559,11 @@ void WebSocketServer::HandleSubscriptions(ClientInfo& client,
                 if (limit != entry.end()) {
                     options.max_payload_bytes = limit_bytes;
                 }
+                if (correlated && options_.prioritize_control) {
+                    // The reply is the next enqueue while mutex_ is held.
+                    options.requires_controls_before =
+                        client.next_frame_sequence + 1;
+                }
                 error = AddSubscription(client, channel, id, options);
             }
         } else if (const auto existing = client.subscription_channels.find(id);
@@ -1575,6 +1610,17 @@ void WebSocketServer::QueueRequest(ClientInfo& client, nlohmann::json message,
     if (!running_) {
         return;
     }
+    uint32_t queue_ms = kMaxRequestQueueMs;
+    if (message["op"] == "publish") {
+        const auto limit = message.find("maxQueueMs");
+        if (limit != message.end() &&
+            (!ReadId(*limit, &queue_ms) || queue_ms == 0 ||
+             queue_ms > kMaxRequestQueueMs)) {
+            ++client.rejected_requests;
+            EnqueueRequestError(client, message, "Invalid publication queue deadline");
+            return;
+        }
+    }
     const bool asset =
         !options_.asset_root.empty() && message["op"] == "fetchAsset";
     auto& requests = asset ? asset_requests_ : control_requests_;
@@ -1594,7 +1640,7 @@ void WebSocketServer::QueueRequest(ClientInfo& client, nlohmann::json message,
     }
     queue.push_back(
         {std::move(message), std::move(binary), cost,
-         std::chrono::steady_clock::now() + std::chrono::seconds(3)});
+         std::chrono::steady_clock::now() + std::chrono::milliseconds(queue_ms)});
     ++requests.count;
     requests.bytes += cost;
     requests.ready.notify_one();
@@ -1796,8 +1842,12 @@ bool WebSocketServer::AcceptConnection(const mg_connection* conn) const {
 
 int WebSocketServer::ConnectCallback(const mg_connection* conn,
                                      void* user_data) {
-    return static_cast<WebSocketServer*>(user_data)->AcceptConnection(conn) ? 0
-                                                                            : 1;
+    auto* server = static_cast<WebSocketServer*>(user_data);
+    if (!server->AcceptConnection(conn)) {
+        return 1;
+    }
+    std::lock_guard<std::mutex> lock(server->mutex_);
+    return server->HasConnectionSlotLocked() ? 0 : 1;
 }
 
 void WebSocketServer::ReadyCallback(mg_connection* conn, void* user_data) {

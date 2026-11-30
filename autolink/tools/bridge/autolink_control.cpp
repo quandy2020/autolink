@@ -53,6 +53,9 @@ constexpr uint64_t kMaxAssetOffset = 9'007'199'254'740'991;
 constexpr size_t kMaxPayloadBytes = 16 * 1024 * 1024;
 constexpr size_t kServicePageTarget = 1024 * 1024;
 constexpr size_t kMaxParameterWatches = 64;
+constexpr size_t kMaxParameterNameBytes = 32 * 1024;
+constexpr size_t kMaxParameterEntryBytes = 256 * 1024;
+constexpr size_t kParameterResponseBudget = 8 * 1024 * 1024;
 constexpr size_t kMaxPublications = 16;
 constexpr auto kParameterBatchBudget = 2s;
 constexpr auto kParameterPollBudget = 1100ms;
@@ -359,6 +362,32 @@ Json ParameterValue(const std::string& full_name, const proto::Param& value) {
             break;
     }
     return result;
+}
+
+struct EncodedParameter {
+    Json item;
+    size_t bytes;
+};
+
+EncodedParameter EncodeParameter(const std::string& name,
+                                 const proto::Param& value) {
+    const auto size = [](const Json& item) {
+        return item.dump(-1, ' ', false, Json::error_handler_t::replace).size();
+    };
+    if (value.string_value().size() <= kMaxParameterEntryBytes &&
+        value.type_name().size() <= kMaxParameterEntryBytes) {
+        auto item = ParameterValue(name, value);
+        const auto bytes = size(item);
+        if (bytes <= kMaxParameterEntryBytes) {
+            return {std::move(item), bytes};
+        }
+    }
+    // A bounded name leaves room for the error even with JSON escaping.
+    Json item{{"name", name},
+              {"value", nullptr},
+              {"error", "Parameter value exceeds the bridge response limit"}};
+    const auto bytes = size(item);
+    return {std::move(item), bytes};
 }
 
 bool AssignParameter(const Json& item, proto::Param* value) {
@@ -1176,14 +1205,27 @@ Json AutolinkControl::GetParameters(const Json& request,
         return Error("Too many parameters in one request");
     }
     auto values = Json::array();
+    size_t remaining = kParameterResponseBudget;
+    bool partial = false;
     const bool complete = VisitParameters(
         names, deadline, [&](const auto& name, const auto& value) {
-            values.push_back(ParameterValue(name, value));
+            if (name.size() > kMaxParameterNameBytes) {
+                partial = true;
+                return true;
+            }
+            auto encoded = EncodeParameter(name, value);
+            const auto bytes = encoded.bytes + 1;
+            if (bytes > remaining) {
+                return false;
+            }
+            remaining -= bytes;
+            partial = partial || encoded.item.contains("error");
+            values.push_back(std::move(encoded.item));
             return true;
         });
     return {{"op", "parameterValues"},
             {"parameters", std::move(values)},
-            {"partial", !complete}};
+            {"partial", partial || !complete}};
 }
 
 Json AutolinkControl::SetParameters(const Json& request,
@@ -1274,10 +1316,17 @@ Json AutolinkControl::WatchParameters(ClientState& client, const Json& request,
         if (names.empty()) {
             complete = VisitParameters(
                 {}, deadline,
-                [&](const auto& name, const auto&) { return add(name); });
+                [&](const auto& name, const auto&) {
+                    if (name.size() > kMaxParameterNameBytes) {
+                        complete = false;
+                        return true;
+                    }
+                    return add(name);
+                }) && complete;
         } else {
             for (const auto& name : names) {
-                if (!parameters_.Allows(name) || !add(name)) {
+                if (name.size() > kMaxParameterNameBytes ||
+                    !parameters_.Allows(name) || !add(name)) {
                     complete = false;
                 }
             }
@@ -1482,7 +1531,7 @@ std::vector<ControlReply> AutolinkControl::Poll(
                 const auto found = latest.find(name);
                 auto value = found == latest.end()
                                  ? Json{{"name", name}, {"value", nullptr}}
-                                 : ParameterValue(name, *found->second);
+                                 : EncodeParameter(name, *found->second).item;
                 current.value =
                     previous && *previous == value
                         ? previous

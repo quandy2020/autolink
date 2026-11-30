@@ -122,6 +122,10 @@ void ConfigureBridge(CLI::App& app) {
                    "WebSocket worker threads")
         ->check(CLI::Range(1, 64))
         ->capture_default_str();
+    app.add_option("--max-clients", options->max_clients,
+                   "Maximum WebSocket clients (0 uses the worker limit)")
+        ->check(CLI::Range(0, 64))
+        ->capture_default_str();
     app.add_flag("!--no-connection-graph", options->connection_graph,
                  "Disable connection graph queries");
     app.callback([options] { RunBridge(*options); });
