@@ -20,11 +20,25 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
+plt.rcParams.update({
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "axes.titlesize": 11,
+    "axes.labelsize": 9,
+    "xtick.labelsize": 8,
+    "ytick.labelsize": 8,
+    "legend.frameon": False,
+    "figure.facecolor": "white",
+    "savefig.facecolor": "white",
+})
+
+PAGE_W = 10.4
+
 COLORS = {"autolink": "#1f77b4", "ros2": "#ff7f0e", "ros2_ipc": "#2ca02c"}
 NAMES = {
     "autolink": "autolink",
-    "ros2": "ROS 2 Humble (Fast DDS)",
-    "ros2_ipc": "ROS 2 + rclcpp intra-process",
+    "ros2": "ROS 2",
+    "ros2_ipc": "ROS 2 intra",
 }
 MODES = ["inproc", "xproc"]
 MODE_TITLE = {"inproc": "same process", "xproc": "two processes"}
@@ -78,6 +92,61 @@ def footer(fig, d):
     fig.text(0.01, -0.01, "median of repetitions: " + ", ".join(parts), fontsize=7, color="gray")
 
 
+def lines(ax, xs, series, ylabel, logy=False, fmt=None):
+    """series: {label: [value per x]}. Ordered x; missing values are gaps."""
+    finite = []
+    for label, vals in series.items():
+        y = [np.nan if v is None else v for v in vals]
+        finite.extend(v for v in y if not np.isnan(v))
+        ax.plot(xs, y, "o-", color=COLORS[label], label=NAMES[label],
+                linewidth=1.6, markersize=5)
+        if fmt:
+            for x, v in zip(xs, y):
+                if not np.isnan(v):
+                    ax.annotate(fmt.format(v), (x, v), textcoords="offset points",
+                                xytext=(0, 4), ha="center", fontsize=6.5)
+    ax.set_ylabel(ylabel)
+    ax.grid(alpha=0.3)
+    if not finite:
+        return
+    if logy:
+        ax.set_yscale("log")
+        ax.margins(y=0.12)
+        return
+    lo, hi = min(finite), max(finite)
+    pad = (hi - lo) * 0.22 if hi > lo else max(hi, 1) * 0.22
+    ax.set_ylim(0 if lo >= 0 else lo - pad, hi + pad)
+
+
+def latency_lines(ax, sizes, p50, p99, ylabel):
+    """Solid p50, dashed p99. One legend entry per backend."""
+    x = np.arange(len(sizes))
+    for label, vals in p50.items():
+        y = [np.nan if v is None else v for v in vals]
+        ax.plot(x, y, "o-", color=COLORS[label], label=NAMES[label],
+                linewidth=1.6, markersize=5)
+        tail = p99.get(label)
+        if tail:
+            ax.plot(x, [np.nan if v is None else v for v in tail], "o--",
+                    color=COLORS[label], linewidth=1.0, markersize=3.5, alpha=0.85)
+    ax.set_xticks(x)
+    ax.set_xticklabels([SIZE_LABEL[s] for s in sizes])
+    ax.set_xlabel("payload")
+    ax.set_ylabel(ylabel)
+    ax.set_yscale("log")
+    ax.grid(alpha=0.3)
+    ax.margins(y=0.15)
+
+
+def size_lines(ax, sizes, series, ylabel, logy=False, xlabel=True):
+    x = np.arange(len(sizes))
+    lines(ax, x, series, ylabel, logy=logy)
+    ax.set_xticks(x)
+    ax.set_xticklabels([SIZE_LABEL[s] for s in sizes])
+    if xlabel:
+        ax.set_xlabel("payload")
+
+
 def grouped_bars(ax, cats, series, ylabel, log=False, fmt="{:.0f}", errs=None):
     """series: {label: [value per cat]}; errs: {label: [upper value per cat]}."""
     n = max(1, len(series))
@@ -117,52 +186,50 @@ def by_size(d, mode, section, get, sizes):
 # ---------------------------------------------------------------------------
 def plot_pubsub_latency(d, out):
     sizes = [16, 1024, 65536, 1048576]
-    fig, axes = plt.subplots(1, 2, figsize=(13, 4.6))
+    fig, axes = plt.subplots(1, 2, figsize=(PAGE_W, 3.7), layout="constrained")
     for ax, mode in zip(axes, MODES):
         p50 = by_size(d, mode, "pubsub_latency", lambda e: e["oneway"]["p50_us"], sizes)
         p99 = by_size(d, mode, "pubsub_latency", lambda e: e["oneway"]["p99_us"], sizes)
-        grouped_bars(ax, [SIZE_LABEL[s] for s in sizes], p50, "one-way latency (us, lower is better)",
-                     log=True, fmt="{:.1f}", errs=p99)
-        ax.set_title("Pub/Sub latency, %s (p50 bar, p99 tick)" % MODE_TITLE[mode])
+        latency_lines(ax, sizes, p50, p99, "µs")
+        ax.set_title(MODE_TITLE[mode])
         ax.legend(fontsize=7)
-    fig.suptitle("Pub/Sub: ping-pong latency (RTT/2), reliable QoS, depth 1000", y=1.02)
-    footer(fig, d)
+    fig.suptitle("Pub/Sub latency, RTT/2. Solid p50, dashed p99.")
     save(fig, out, "1_pubsub_latency.png")
 
 
 def plot_pubsub_throughput(d, out):
     sizes = [1024, 65536, 1048576]
-    fig, axes = plt.subplots(2, 3, figsize=(16, 8))
+    fig, axes = plt.subplots(2, 3, figsize=(PAGE_W, 5.8), layout="constrained")
+    specs = [
+        ("msgs_per_s", "messages / s", True),
+        ("mb_per_s", "MiB / s", True),
+        ("delivery_pct", "delivery (%)", False),
+    ]
     for row, mode in enumerate(MODES):
-        cols = [
-            ("msgs_per_s", "messages / s (higher is better)", True, "{:.0f}"),
-            ("mb_per_s", "MiB / s (higher is better)", True, "{:.0f}"),
-            ("delivery_pct", "delivered % of burst", False, "{:.1f}"),
-        ]
-        for col, (key, yl, log, fmt) in enumerate(cols):
+        for col, (key, yl, log) in enumerate(specs):
             ax = axes[row][col]
             ser = by_size(d, mode, "pubsub_throughput", lambda e, k=key: e[k], sizes)
-            grouped_bars(ax, [SIZE_LABEL[s] for s in sizes], ser, yl, log=log, fmt=fmt)
-            ax.set_title("%s - %s" % (MODE_TITLE[mode], key))
+            size_lines(ax, sizes, ser, MODE_TITLE[mode] if col == 0 else "",
+                       logy=log, xlabel=(row == 1))
+            if row == 0:
+                ax.set_title(yl)
             if key == "delivery_pct":
-                ax.set_ylim(0, 125)
-            if row == 0 and col == 0:
-                ax.legend(fontsize=7)
-    fig.suptitle("Pub/Sub throughput: unthrottled burst, receiver-side counting", y=1.0)
-    footer(fig, d)
+                ax.set_ylim(0, 110)
+            if row == 0 and col == 1:
+                ax.legend(fontsize=8, loc="upper left")
+    fig.suptitle("Pub/Sub throughput, unthrottled burst")
     save(fig, out, "2_pubsub_throughput.png")
 
 
 def plot_service(d, out):
     sizes = [16, 1024, 65536, 1048576]
-    fig, axes = plt.subplots(2, 2, figsize=(14, 9))
+    fig, axes = plt.subplots(2, 2, figsize=(PAGE_W, 6.6), layout="constrained")
     for col, mode in enumerate(MODES):
         ax = axes[0][col]
         p50 = by_size(d, mode, "service_latency", lambda e: e["rtt"]["p50_us"], sizes)
         p99 = by_size(d, mode, "service_latency", lambda e: e["rtt"]["p99_us"], sizes)
-        grouped_bars(ax, [SIZE_LABEL[s] for s in sizes], p50, "round-trip (us, lower is better)",
-                     log=True, fmt="{:.0f}", errs=p99)
-        ax.set_title("Service RTT, %s (p50 bar, p99 tick)" % MODE_TITLE[mode])
+        latency_lines(ax, sizes, p50, p99, "RTT (µs)")
+        ax.set_title(MODE_TITLE[mode])
         if col == 0:
             ax.legend(fontsize=7)
         ax = axes[1][col]
@@ -173,40 +240,33 @@ def plot_service(d, out):
                   for c in clients]
             ax.plot(clients, [np.nan if y is None else y for y in ys], "o-",
                     color=COLORS[l], label=NAMES[l])
-            for c, y in zip(clients, ys):
-                if y is not None:
-                    ax.annotate("%.0f" % y, (c, y), textcoords="offset points", xytext=(0, 5),
-                                ha="center", fontsize=7)
         ax.set_xscale("log", base=2)
         ax.set_xticks(clients)
         ax.set_xticklabels([str(c) for c in clients])
-        ax.set_xlabel("concurrent clients (one node each)")
-        ax.set_ylabel("requests / s (higher is better)")
-        ax.set_title("Service throughput (16 B payload), %s" % MODE_TITLE[mode])
+        ax.set_xlabel("clients")
+        ax.set_ylabel("requests / s")
+        ax.set_title("throughput, 16 B, %s" % MODE_TITLE[mode])
         ax.grid(alpha=0.3)
-        ax.margins(y=0.2)
-    fig.suptitle("Service / Client", y=1.0)
-    footer(fig, d)
+        ax.set_ylim(bottom=0)
+    fig.suptitle("Service. Top: RTT, solid p50 / dashed p99. Bottom: throughput.")
     save(fig, out, "3_service.png")
 
 
 def plot_action(d, out):
-    fig, axes = plt.subplots(2, 4, figsize=(20, 9))
-    for row, mode in enumerate(MODES):
+    fig, axes = plt.subplots(4, 2, figsize=(PAGE_W, 10.2), layout="constrained")
+    for col, mode in enumerate(MODES):
         labels = d.labels(mode)
         # accept / total
-        ax = axes[row][0]
+        ax = axes[0][col]
         ser = {}
         for l in labels:
             ser[l] = [d.med(l, mode, lambda r: r["action_latency"]["accept"]["p50_us"]),
                       d.med(l, mode, lambda r: r["action_latency"]["total"]["p50_us"])]
-        grouped_bars(ax, ["goal accepted", "goal -> result"], ser, "p50 (us, lower is better)",
-                     fmt="{:.0f}")
-        ax.set_title("Action latency, %s" % MODE_TITLE[mode])
-        if row == 0:
+        grouped_bars(ax, ["accepted", "result"], ser, "p50 (µs)", fmt="{:.0f}")
+        ax.set_title("latency, %s" % MODE_TITLE[mode])
+        if col == 0:
             ax.legend(fontsize=7)
-        # deferred / cancel
-        ax = axes[row][1]
+        ax = axes[1][col]
         ser = {}
         for l in labels:
             ser[l] = [
@@ -214,23 +274,14 @@ def plot_action(d, out):
                 d.med(l, mode, lambda r: r["action_cancel"]["cancel_ack"]["p50_us"]),
                 d.med(l, mode, lambda r: r["action_cancel"]["cancel_to_canceled"]["p50_us"]),
             ]
-        grouped_bars(ax, ["finish -> result\n(20 ms job)", "cancel\nack", "cancel ->\nCANCELED"],
-                     ser, "p50 (us, lower is better)", fmt="{:.0f}")
-        ax.set_title("Deferred result / cancel, %s" % MODE_TITLE[mode])
-        # feedback
-        ax = axes[row][2]
+        grouped_bars(ax, ["finish→result", "cancel ack", "canceled"], ser,
+                     "p50 (µs)", fmt="{:.0f}")
+        ax.set_title("deferred / cancel, %s" % MODE_TITLE[mode])
+        ax = axes[2][col]
         ser = {l: [d.med(l, mode, lambda r: r["action_feedback"]["latency"]["p50_us"])] for l in labels}
-        grouped_bars(ax, ["feedback latency p50"], ser, "us (lower is better)", fmt="{:.0f}")
-        n = max(1, len(labels))
-        width = 0.8 / n
-        for i, l in enumerate(labels):
-            dl = d.med(l, mode, lambda r: r["action_feedback"]["delivery_pct"])
-            if dl is not None:
-                ax.text(-0.4 + width * (i + 0.5), 0, "%.0f%%\ndelivered" % dl, ha="center",
-                        va="bottom", fontsize=7, color="white", fontweight="bold")
-        ax.set_title("Feedback burst (200 msgs), %s" % MODE_TITLE[mode])
-        # throughput
-        ax = axes[row][3]
+        grouped_bars(ax, ["latency"], ser, "µs", fmt="{:.0f}")
+        ax.set_title("feedback, 200 msgs, %s" % MODE_TITLE[mode])
+        ax = axes[3][col]
         clients = [1, 2, 4, 8]
         for l in labels:
             ys = [d.med(l, mode, lambda r, c=c: next(e for e in r["action_throughput"]
@@ -238,47 +289,36 @@ def plot_action(d, out):
                   for c in clients]
             ax.plot(clients, [np.nan if y is None else y for y in ys], "o-",
                     color=COLORS[l], label=NAMES[l])
-            for c, y in zip(clients, ys):
-                if y is not None:
-                    ax.annotate("%.0f" % y, (c, y), textcoords="offset points", xytext=(0, 5),
-                                ha="center", fontsize=7)
         ax.set_xscale("log", base=2)
         ax.set_xticks(clients)
         ax.set_xticklabels([str(c) for c in clients])
         ax.set_xlabel("concurrent clients")
-        ax.set_ylabel("goals / s (higher is better)")
-        ax.set_title("Action throughput, %s" % MODE_TITLE[mode])
+        ax.set_ylabel("goals / s")
+        ax.set_title("throughput, %s" % MODE_TITLE[mode])
         ax.grid(alpha=0.3)
-        ax.margins(y=0.2)
-    fig.suptitle("Action (autolink action vs rclcpp_action)", y=1.0)
-    footer(fig, d)
+        ax.set_ylim(bottom=0)
+    fig.suptitle("Action")
     save(fig, out, "4_action.png")
 
 
 def plot_misc(d, out):
-    fig, axes = plt.subplots(1, 4, figsize=(20, 4.8))
-    # parameters
-    ax = axes[0]
+    fig, axes = plt.subplots(2, 2, figsize=(PAGE_W, 6.4), layout="constrained")
+    ax = axes[0][0]
     ser = {}
     for l in d.labels("xproc"):
         ser[l] = [d.med(l, "xproc", lambda r: r["param_latency"]["set"]["p50_us"]),
                   d.med(l, "xproc", lambda r: r["param_latency"]["get"]["p50_us"])]
-    grouped_bars(ax, ["set", "get"], ser, "p50 round-trip (us, lower is better)", fmt="{:.0f}")
-    ax.set_title("Parameters (two processes)")
+    grouped_bars(ax, ["set", "get"], ser, "p50 RTT (µs)", fmt="{:.0f}")
+    ax.set_title("Parameters, two processes")
     ax.legend(fontsize=7)
-    # cold start
-    ax = axes[1]
-    ser = {}
-    for mode in MODES:
-        pass
+    ax = axes[0][1]
     ser = {l: [d.med(l, m, lambda r: r["coldstart"]["median_ms"]) for m in MODES]
            for l in ("autolink", "ros2", "ros2_ipc")
            if any(d.reps(l, m) for m in MODES)}
     grouped_bars(ax, [MODE_TITLE[m] for m in MODES], ser,
-                 "first successful call (ms, lower is better)", log=True, fmt="{:.1f}")
-    ax.set_title("Cold start: new node + client -> first reply")
-    # serialization
-    ax = axes[2]
+                 "first reply (ms)", log=True, fmt="{:.1f}")
+    ax.set_title("Cold start")
+    ax = axes[1][0]
     sizes = [64, 1024, 65536, 1048576]
     for l in d.labels("inproc"):
         ys = [d.med(l, "inproc", lambda r, s=s: next(e for e in r["serialization"]
@@ -288,24 +328,47 @@ def plot_misc(d, out):
     ax.set_xticks(range(len(sizes)))
     ax.set_xticklabels([SIZE_LABEL[s] for s in sizes])
     ax.set_yscale("log")
-    ax.set_ylabel("serialize + deserialize (ns/op, lower is better)")
-    ax.set_title("Serialization (protobuf vs CDR)")
+    ax.set_ylabel("ns / op")
+    ax.set_xlabel("payload")
+    ax.set_title("Serialization")
     ax.grid(alpha=0.3)
     ax.legend(fontsize=7)
-    # memory
-    ax = axes[3]
+    ax = axes[1][1]
     keys = [("inproc", "driver"), ("xproc", "driver"), ("xproc", "responder")]
-    labs = ["same process", "client proc\n(two procs)", "server proc\n(two procs)"]
+    labs = ["same process", "client", "server"]
     ser = {}
     for l in ("autolink", "ros2", "ros2_ipc"):
         vals = [d.med(l, m, lambda r, k=k: r["rss_kb"][k + "_peak"] / 1024.0) for m, k in keys]
         if any(v is not None for v in vals):
             ser[l] = vals
-    grouped_bars(ax, labs, ser, "peak RSS after the whole run (MiB)", fmt="{:.0f}")
-    ax.set_title("Memory (includes shared-memory mappings)")
-    fig.suptitle("Parameters, cold start, serialization, memory", y=1.03)
-    footer(fig, d)
+    grouped_bars(ax, labs, ser, "peak RSS (MiB)", fmt="{:.0f}")
+    ax.set_title("Memory")
+    fig.suptitle("Parameters, cold start, serialization, memory")
     save(fig, out, "5_params_coldstart_serialization_memory.png")
+
+
+def plot_zero_copy(out):
+    """Cross-process one-way latency from benchmark/autolink/zero_copy_bench."""
+    labels = ["64 B", "64 KiB", "1 MiB", "4 MiB", "10 MiB"]
+    x = np.arange(len(labels))
+    series = {
+        "protobuf SHM": [14.9, 30.3, 178.6, 632.9, 1253.9],
+        "Loan / Publish / Take": [17.1, 13.6, 7.9, 10.3, 7.6],
+    }
+    colors = {"protobuf SHM": "#ff7f0e", "Loan / Publish / Take": "#1f77b4"}
+    fig, ax = plt.subplots(figsize=(PAGE_W, 4.4), layout="constrained")
+    for name, ys in series.items():
+        ax.plot(x, ys, "o-", color=colors[name], label=name, linewidth=1.6, markersize=5)
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels)
+    ax.set_xlabel("payload")
+    ax.set_ylabel("one-way latency (µs)")
+    ax.set_yscale("log")
+    ax.set_title("Cross-process zero-copy vs protobuf SHM (p50)")
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=8)
+    ax.margins(y=0.15)
+    save(fig, out, "6_zero_copy.png")
 
 
 def plot_summary(d, out):
@@ -348,7 +411,7 @@ def plot_summary(d, out):
         ("parameter set", lat("param_latency", ["set", "p50_us"]), False),
         ("cold start", lambda r: r["coldstart"]["median_ms"], False),
     ]
-    fig, axes = plt.subplots(1, 2, figsize=(15, 7), sharey=True)
+    fig, axes = plt.subplots(1, 2, figsize=(PAGE_W, 5.6), sharey=True, layout="constrained")
     for ax, mode in zip(axes, MODES):
         names, vals, cols = [], [], []
         for title, fn, higher in metrics:
@@ -363,6 +426,7 @@ def plot_summary(d, out):
         y = np.arange(len(names))
         ax.barh(y, vals, color=cols)
         ax.set_xscale("log")
+        ax.set_xlim(0.8, max(vals) * 2.4)
         ax.axvline(1.0, color="black", lw=1)
         ax.set_yticks(y)
         ax.set_yticklabels(names, fontsize=8)
@@ -371,10 +435,9 @@ def plot_summary(d, out):
         for yy, v in zip(y, vals):
             ax.text(v, yy, " %.2fx" % v, va="center", fontsize=7)
         ax.set_title("%s" % MODE_TITLE[mode])
-        ax.set_xlabel("advantage factor (log):  <- ROS 2 better | autolink better ->")
+        ax.set_xlabel("speedup (log), 1× = parity")
         ax.grid(axis="x", alpha=0.3)
-    fig.suptitle("autolink vs ROS 2 Humble (rmw_fastrtps_cpp): relative result per metric", y=1.0)
-    footer(fig, d)
+    fig.suptitle("Speedup versus ROS 2 Fast DDS")
     save(fig, out, "0_summary.png")
 
 
@@ -393,6 +456,7 @@ def main():
     plot_service(d, args.out)
     plot_action(d, args.out)
     plot_misc(d, args.out)
+    plot_zero_copy(args.out)
 
 
 if __name__ == "__main__":

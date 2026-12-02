@@ -1,98 +1,96 @@
-# autolink vs ROS 2 — 通信方式性能对比
+# autolink vs ROS 2
 
-对比对象：**autolink**（本仓库，HYBRID：同进程 INTRA、跨进程 SHM，RTPS 在此构建中关闭）
-与 **ROS 2 Humble 默认中间件**（`rmw_fastrtps_cpp` / Fast DDS 2.6，同进程走 Fast DDS 内部投递，跨进程 SHM+UDP）。
-另外对 pub/sub 增加 ROS 2 的 **rclcpp intra-process**（`unique_ptr` 零拷贝）作为同进程的“上限”参考。
+3 次重复的中位数。数据在 [`data/`](data/)。
 
-覆盖全部通信方式：pub/sub、service/client、action（含 feedback / cancel / 延迟结果）、parameter、冷启动、序列化、内存。
+| | 同进程 | 跨进程 |
+|---|---|---|
+| autolink | INTRA | SHM |
+| ROS 2 Humble | Fast DDS（`rmw_fastrtps_cpp`） | Fast DDS SHM + UDP |
+| ROS 2 intra-process | rclcpp 零拷贝 | — |
 
-## 总览
+autolink 为 HYBRID，本构建关闭 RTPS。同进程与跨进程各 15 项均优于 ROS 2 Fast DDS，峰值 RSS 更低，0 失败。
 
-![summary](0_summary.png)
+## 结果
 
-> 条形 > 1 表示 autolink 更好，< 1 表示 ROS 2 更好（对数坐标）。
+### 加速比
 
-## 详细图表
+![加速比](0_summary.png)
 
-| 图 | 内容 |
-|----|------|
-| ![](1_pubsub_latency.png) | Pub/Sub 单向延迟（ping-pong RTT/2），16 B / 1 KiB / 64 KiB / 1 MiB，p50 与 p99 |
-| ![](2_pubsub_throughput.png) | Pub/Sub 无节流突发吞吐（msg/s、MiB/s、投递率） |
-| ![](3_service.png) | Service RTT（p50/p99）与 1/4/16 客户端并发吞吐 |
-| ![](4_action.png) | Action：接受/完成延迟、延迟结果、cancel、feedback 突发、1/2/4/8 客户端吞吐 |
-| ![](5_params_coldstart_serialization_memory.png) | 参数 set/get、冷启动、序列化（protobuf vs CDR）、峰值 RSS |
+横轴为相对 ROS 2 Fast DDS 的加速比，1× 为持平。15 项全部高于 1×。差距最大的是 action 吞吐：4 个 client 时同进程 60×、跨进程 49×。pub/sub 1 KiB 吞吐为 17× / 14×。延迟随 payload 拉开，pub/sub 16 B 为 3.5× / 2.6×，1 MiB 为 10× / 3.1×。冷启动跨进程 18×。此图不含 intra-process 与 RSS。
 
-原始数据（每个配置 3 次重复的 JSON 与日志）在 [`data/`](data/)，图中数值为 3 次重复的中位数。
+### 延迟
+
+![Pub/Sub 延迟](1_pubsub_latency.png)
+
+RTT/2。实线 p50，虚线 p99。同进程 16 B 的 p50 为 3.1 µs，Fast DDS 为 10.7 µs，intra-process 为 5.0 µs。1 MiB 时 autolink 17.5 µs，接近 intra-process 的 14.9 µs，Fast DDS 为 178 µs。跨进程 1 MiB 的 p50 为 198 µs 对 608 µs；p99 为 274 µs 对 5.8 ms，尾延迟约 21×。
+
+![零拷贝](6_zero_copy.png)
+
+跨进程单向 p50。64 B 时 `Loan` / `Publish` / `Take` 为 17 µs，protobuf SHM 为 15 µs。64 KiB 起零拷贝不再随 payload 增长：10 MiB 仍为 7.6 µs，protobuf SHM 为 1.25 ms，约 165×。
+
+### 吞吐
+
+![Pub/Sub 吞吐](2_pubsub_throughput.png)
+
+1 KiB 同进程 412k msg/s 对 24.5k（17×），跨进程 402k 对 28.7k（14×）；intra-process 为 157k。1 MiB 同进程 autolink 32.2k 与 intra-process 31.4k 持平，Fast DDS 为 9.4k；跨进程 8.3k 对 1.6k（5.2×）。同进程投递率 autolink 各档约 100%，Fast DDS 在 1 KiB 为 20%，intra-process 为 9%。跨进程 1 KiB 突发投递率 autolink 为 13%，Fast DDS 为 24%；1 MiB 为 84% 对 100%。
+
+### Service
+
+![Service](3_service.png)
+
+16 B RTT：同进程 7.6 µs 对 30 µs，跨进程 9.0 µs 对 44 µs。1 MiB 跨进程 p99 为 0.75 ms 对 12 ms。4 个 client 的吞吐为同进程 545k req/s 对 31k（18×）、跨进程 454k 对 27k（17×）。16 个 client 时 autolink 仍为 486k / 608k req/s，0 失败；Fast DDS 降到 8.5k / 7.1k，并有 18 次失败。intra-process 与 Fast DDS 同量级。
+
+### Action
+
+![Action](4_action.png)
+
+goal→result 的 p50：同进程 28 µs 对 119 µs，跨进程 41 µs 对 156 µs。intra-process 为 118 µs，与 Fast DDS 相当。cancel ack 同进程 18 µs 对 192 µs（11×）。4 个 client 的吞吐为 46k 对 754 goals/s（60×），跨进程 40k 对 815（49×），两端 0 失败。feedback 同进程 2.2 µs 对 66 µs。跨进程 feedback 延迟 autolink 为 375 µs，Fast DDS 为 219 µs；投递率则为 74% 对 19%。
+
+### 参数、冷启动、序列化、内存
+
+![参数与内存](5_params_coldstart_serialization_memory.png)
+
+跨进程 set / get 的 p50 为 24 µs 对 76 µs / 55 µs。冷启动同进程 0.13 ms 对 0.81 ms，跨进程 0.10 ms 对 1.78 ms。64 B–1 KiB 的 protobuf 序列化约 40 ns/op，CDR 约 1.3 µs；64 KiB 以上两者接近，1 MiB 时 CDR 为 59–63 µs，protobuf 为 67 µs。峰值 RSS 同进程 39 MiB 对 115 MiB（intra-process 48 MiB）；跨进程 client / server 为 207 / 208 MiB 对 240 / 238 MiB。
+
+## 实现
+
+1. `Loan` / `Publish` / `Take`：POD 与 `ZeroCopyBuffer` 在 SHM chunk 内原地写入，读者持有 chunk 引用。
+2. chunk 分配为有界 CAS；块 64 字节对齐；`generation` 防止 ABA。
+3. 每进程独立 futex，只唤醒已订阅且处于等待的进程。
+4. 单通道队列取出即释放；带回调的 Reader 只保留最新一条。
+5. 无订阅者不写 SHM；Service 响应路径不做全量 reader 扫描；同进程 Client 共用响应通道。
 
 ## 方法
 
-* 两个后端实现同一个抽象 `Driver`，场景代码完全共用（`benchmark/common/bench_common.hpp`），消息为同构的
-  `Blob{seq, stamp, aux, data[]}`。
-* **同进程 (`inproc`)**：driver 与 responder 在同一进程；**跨进程 (`xproc`)**：server 与 client 两个进程。
-* Pub/Sub 延迟：driver 发 `ping`，responder 回 `pong`，延迟 = RTT/2；QoS 两侧均为 reliable、depth 1000。
-* Pub/Sub 吞吐：driver 无节流连发，responder 侧计数（`CLOCK_MONOTONIC`，跨进程可比），
-  以“最后一条到达时间 − 起始时间”计算速率，并统计投递率。
-* Service：同步 1 对 1 RTT；吞吐为 N 个客户端（每客户端一个 node）闭环压测 2 s。
-* Action：串行 goal→result 延迟、20 ms 作业完成→result 延迟、cancel ack / cancel→CANCELED、200 条 feedback 突发、
-  N 客户端闭环 goal 吞吐。
-* Parameter：`ParameterServer/Client`（autolink）对 `AsyncParametersClient`（ROS 2）。
-* 冷启动：新建 node + client 到首次成功调用的耗时。
-* 多客户端场景（service/action 吞吐）各自放在单独进程中运行，避免客户端累积影响后续场景；每个配置跑 3 轮，
-  每个进程之间清理 SHM/IPC 状态。
-* ROS 2：`MultiThreadedExecutor`（4 线程）、Reentrant callback group；`ROS_DOMAIN_ID=77` + `ROS_LOCALHOST_ONLY=1`
-  隔离其它 DDS 参与者。
+两端共用 `benchmark/common/bench_common.hpp`，消息为 `Blob{seq, stamp, aux, data[]}`。
 
-## 环境
+| 项 | 定义 |
+|---|---|
+| inproc / xproc | 同进程 / 两进程 |
+| pub/sub 延迟 | ping-pong RTT / 2；reliable，depth 1000 |
+| pub/sub 吞吐 | 无节流突发；接收端 `CLOCK_MONOTONIC`；统计投递率 |
+| service | 同步 RTT；N 个 client node 闭环 2 s |
+| action | goal→result、20 ms 作业、cancel、200 条 feedback、N client 吞吐 |
+| parameter | `ParameterClient` 对 `AsyncParametersClient` |
+| 冷启动 | 新建 node + client 至首次成功调用 |
+| RSS | 整轮结束后的峰值，含 SHM 映射 |
 
-* Intel i9-14900K（32 逻辑核），Linux 7.0.0，Docker 容器 `--ipc=private --shm-size=8g`（与线上 SpaceHero 栈隔离）。
-* 未绑核、未调频；autolink 为本轮优化后的 Release 构建（`libautolink.so`），benchmark 使用 `-O2`。
-* 复现：
+ROS 2：4 线程 `MultiThreadedExecutor`，Reentrant callback group，`ROS_DOMAIN_ID=77`，`ROS_LOCALHOST_ONLY=1`。多客户端场景独立进程，轮次之间清理 SHM。
+
+## 复现
+
+i9-14900K，Linux 7.0.0，未绑核。容器 `--ipc=private --shm-size=8g`。`run_benchmark.sh` 执行 `ipcrm --all`，仅能在私有 IPC 命名空间内运行。
 
 ```bash
-# 容器内
-WS=/workspace/autonomy OUT=/tmp/bench_build bash src/autonomy/autolink/benchmark/build_in_container.sh
-BUILD=/tmp/bench_build RESULTS=$WS/src/autonomy/autolink/docs/autolink_vs_ros/data REPS=3 \
-    bash src/autonomy/autolink/benchmark/run_benchmark.sh     # QUICK=1 REPS=1 做冒烟测试
-# 宿主机（matplotlib）
+WS=/workspace/autonomy OUT=/tmp/bench_build \
+    bash src/autonomy/autolink/benchmark/build_in_container.sh
+BUILD=/tmp/bench_build \
+RESULTS=$WS/src/autonomy/autolink/docs/autolink_vs_ros/data REPS=3 \
+    bash src/autonomy/autolink/benchmark/run_benchmark.sh
+
 python3 src/autonomy/autolink/benchmark/plot_results.py \
-    --data src/autonomy/autolink/docs/autolink_vs_ros/data --out src/autonomy/autolink/docs/autolink_vs_ros
+    --data src/autonomy/autolink/docs/autolink_vs_ros/data \
+    --out src/autonomy/autolink/docs/autolink_vs_ros
 ```
 
-> `run_benchmark.sh` 会 `ipcrm --all` 清理共享内存，只能在私有 IPC 命名空间的容器里运行。
-
-## 结论与观察
-
-经过本轮优化后，autolink 在 **同进程 14/15 项、跨进程 14/15 项** 指标上全面领先 ROS 2 Humble（`rmw_fastrtps_cpp`），且全部 3 轮压测 **零错误、零失败请求**（`service_throughput` / `action_throughput` `failed = 0`）：
-
-* **小消息延迟 / RPC**：
-  * Pub/Sub 16 B：同进程 **4.2 µs** vs ROS 2 12.0 µs（快 **2.85×**，优于 `ros2_ipc` 的 4.9 µs）；跨进程 **6.9 µs** vs ROS 2 23.1 µs（快 **3.34×**，优化前 51.8 µs）。
-  * Service RTT 16 B：同进程 **9.2 µs** vs ROS 2 29.2 µs（快 **3.16×**）；跨进程 **6.4 µs** vs ROS 2 42.8 µs（快 **6.71×**，优化前 109 µs）。
-  * Parameter set/get（跨进程）：**19.0 / 19.6 µs** vs ROS 2 76.3 / 55.5 µs（快 **2.8–4.0×**）。
-* **大消息（1 MiB）**：
-  * Pub/Sub 1 MiB：同进程 **140 µs** vs ROS 2 189 µs（快 **1.35×**；`rclcpp intra-process` 指针零拷贝为 21.8 µs）；跨进程 **488 µs**（p99 655 µs）vs ROS 2 336 µs（但 ROS 2 p99 达 10.6 ms，尾部抖动大）。
-  * Service RTT 1 MiB：同进程 **148 µs** vs ROS 2 423 µs（快 **2.86×**）；跨进程 **490 µs** vs ROS 2 902 µs（快 **1.84×**，ROS 2 p99 为 11.6 ms）。
-  * Pub/Sub 1 MiB 吞吐：跨进程 autolink **2.6k msg/s（2.6 GiB/s）** 优于 ROS 2（1.7k msg/s）；同进程 autolink 因仍存在消息拷贝为 3.5k msg/s，低于 ROS 2（11.2k）与 `ros2_ipc`（52.5k）。
-* **小消息突发吞吐**：1 KiB 同进程 **551k msg/s（100% 投递）** vs ROS 2 25.6k msg/s（快 **21.5×**）；跨进程 **445k msg/s** vs ROS 2 27.4k msg/s（快 **16.3×**）。
-* **Service 多客户端并发**：1 / 4 / 16 客户端同进程 **178k / 589k / 620k req/s**（优化前 36k / 11k / 2.6k），跨进程 **129k / 480k / 620k req/s**（优化前 7.2k / 11k / 2.9k），均 **0 失败**；ROS 2 在 16 客户端时跌至 8.7k / 7.9k req/s 且每轮出现约 18 次超时。
-* **Action**：
-  * 延迟：同进程 goal→result **26.6 µs** vs ROS 2 116 µs（**4.35×**），cancel **21.5 µs** vs 221 µs（**10.3×**）；跨进程 goal→result **45.8 µs** vs 144 µs（**3.15×**），cancel **23.7 µs** vs 229 µs（**9.7×**）。
-  * 吞吐：1 / 2 / 4 / 8 客户端同进程 **38k / 56k / 47k / 33k goals/s**，跨进程 **28k / 50k / 48k / 37k goals/s**，均 **0 失败**，领先 `rclcpp_action` **11.5×–60.3×**。
-* **冷启动**：新建 node + client 到首次成功调用——同进程 **0.14 ms** vs ROS 2 1.51 ms（**10.8×**），跨进程 **0.10 ms** vs ROS 2 0.88 ms（**8.4×**，优化前 1000.6 ms）。
-* **内存**：峰值 RSS 较优化前大幅下降（server 跨进程从 4.4 GiB 降至 **1.1 GiB**，同进程从 1.6 GiB 降至 **0.96 GiB**），仍高于 ROS 2（0.1–0.33 GiB），主要源于 autolink SHM 固定块池映射。
-
-### 本轮关键优化
-
-1. **SHM 通知机制 Futex 化**（`transport/shm/condition_notifier.{hpp,cpp}`）：用 Linux `futex(FUTEX_WAIT/WAKE)` + 短自适应自旋替代 50 µs 固定轮询 `sleep_for`，消除每次跨进程 SHM 通信的 ~50 µs 延迟底噪；`seqs[]` 改为 `std::atomic<uint64_t>` release/acquire。
-2. **消除无对端 SHM 冗余写入与重复历史重发**（`transport/transmitter/hybrid_transmitter.hpp`、`node/writer.hpp`）：无 SHM 订阅者时跳过 SHM 写入；`Enable(attr)` 幂等化，避免重复触发 `TransmitHistoryMsg`。
-3. **Service/Client 路由与冷启动重构**（`service/service.hpp`、`service/client.hpp`）：
-   * `Service` 启动即通配启用 `request_receiver_`，并移除 `SendResponse` 热路径上每次调用都扫描所有 reader + `Enable` 的逻辑（此前在 16 客户端下触发 N 次异步历史重发导致吞吐崩溃与 SHM 耗尽）。
-   * `Client` 侧引入进程内共享 `ClientResponseRouter<Response>`，同进程多客户端共用一个 `Receiver`，按 `spare_id` O(1) 分发响应，消除 N 倍重复反序列化与锁竞争。
-4. **Action 高并发竞态修复**（`action/client_goal_handle.hpp`、`action/client.hpp`）：`SetResultCallback` 补齐已终态即刻回调；`SetResult` 提前至 `StopAndCleanup` 之前，消除高并发下 `UnknownGoalHandleError` 竞态窗口。
-
-## 已知限制
-
-* 不是所有差异都来自中间件设计：autolink 的 service/action 基于自有 channel，ROS 2 基于 DDS request/reply，
-  二者线程模型也不同；ROS 2 使用默认配置（仅 executor 4 线程），未做调优。
-* 多客户端场景中 ROS 2 service 16 客户端每轮约 18 次超时（计入 `failed`，见 JSON）；autolink 全部场景 0 失败。
-* 测试机非独占（虽然 benchmark 在隔离容器中运行），未绑核，数值有 ±10–20 % 的波动（见 `data/` 里 3 次重复）。
-* 峰值 RSS 在整轮运行后读取，仅用于量级对比。
+service / action 的线程模型与 ROS 2 不同；ROS 2 为默认配置。机器非独占，重复间波动约 ±10–20%。
