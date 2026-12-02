@@ -4,7 +4,8 @@
   python3 plot_results.py --data docs/autolink_vs_ros/data --out docs/autolink_vs_ros
 
 Every number is the median over the repetitions found in --data
-(<label>_<mode>_r<rep>.json).  Labels: autolink, ros2, ros2_ipc.
+(<label>_<mode>_r<rep>.json).  Plotted labels: autolink, fastrtps, cyclone.
+Intra-process files (fastrtps_ipc_*, cyclone_ipc_*) are kept and not drawn.
 """
 import argparse
 import glob
@@ -34,12 +35,17 @@ plt.rcParams.update({
 
 PAGE_W = 10.4
 
-COLORS = {"autolink": "#1f77b4", "ros2": "#ff7f0e", "ros2_ipc": "#2ca02c"}
+COLORS = {
+    "autolink": "#1f77b4",
+    "fastrtps": "#ff7f0e",
+    "cyclone": "#9467bd",
+}
 NAMES = {
     "autolink": "autolink",
-    "ros2": "ROS 2",
-    "ros2_ipc": "ROS 2 intra",
+    "fastrtps": "Fast DDS",
+    "cyclone": "Cyclone DDS",
 }
+PLOT_LABELS = ("autolink", "fastrtps", "cyclone")
 MODES = ["inproc", "xproc"]
 MODE_TITLE = {"inproc": "same process", "xproc": "two processes"}
 SIZE_LABEL = {16: "16 B", 64: "64 B", 1024: "1 KiB", 65536: "64 KiB", 1048576: "1 MiB"}
@@ -59,7 +65,7 @@ class Data:
                 pass
 
     def labels(self, mode):
-        return [l for l in ("autolink", "ros2", "ros2_ipc") if (l, mode) in self.runs]
+        return [l for l in PLOT_LABELS if (l, mode) in self.runs]
 
     def reps(self, label, mode):
         return len(self.runs.get((label, mode), []))
@@ -313,7 +319,7 @@ def plot_misc(d, out):
     ax.legend(fontsize=7)
     ax = axes[0][1]
     ser = {l: [d.med(l, m, lambda r: r["coldstart"]["median_ms"]) for m in MODES]
-           for l in ("autolink", "ros2", "ros2_ipc")
+           for l in PLOT_LABELS
            if any(d.reps(l, m) for m in MODES)}
     grouped_bars(ax, [MODE_TITLE[m] for m in MODES], ser,
                  "first reply (ms)", log=True, fmt="{:.1f}")
@@ -337,7 +343,7 @@ def plot_misc(d, out):
     keys = [("inproc", "driver"), ("xproc", "driver"), ("xproc", "responder")]
     labs = ["same process", "client", "server"]
     ser = {}
-    for l in ("autolink", "ros2", "ros2_ipc"):
+    for l in PLOT_LABELS:
         vals = [d.med(l, m, lambda r, k=k: r["rss_kb"][k + "_peak"] / 1024.0) for m, k in keys]
         if any(v is not None for v in vals):
             ser[l] = vals
@@ -347,24 +353,59 @@ def plot_misc(d, out):
     save(fig, out, "5_params_coldstart_serialization_memory.png")
 
 
-def plot_zero_copy(out):
-    """Cross-process one-way latency from benchmark/autolink/zero_copy_bench."""
-    labels = ["64 B", "64 KiB", "1 MiB", "4 MiB", "10 MiB"]
+ZC_ROW = re.compile(
+    r"^(\d+ (?:B|KiB|MiB))\s*\|\s*([\d.]+) /\s*[\d.]+ /\s*[\d.]+ us"
+    r"\s*\|\s*([\d.]+) /\s*[\d.]+ /\s*[\d.]+ us"
+)
+
+
+def load_zero_copy(folder):
+    """Parses data/zero_copy_r<rep>.txt (zero_copy_bench stdout).
+
+    Returns {size_label: {"pb": [p50 per rep], "zc": [p50 per rep]}} in
+    payload order.  Values are one-way p50 latencies in µs.
+    """
+    rows = {}
+    for path in sorted(glob.glob(os.path.join(folder, "zero_copy_r*.txt"))):
+        with open(path) as f:
+            for line in f:
+                m = ZC_ROW.match(line.strip())
+                if not m:
+                    continue
+                row = rows.setdefault(m.group(1), {"pb": [], "zc": []})
+                row["pb"].append(float(m.group(2)))
+                row["zc"].append(float(m.group(3)))
+    return rows
+
+
+def plot_zero_copy(data_folder, out):
+    """Cross-process one-way p50 latency: protobuf SHM vs Loan/Publish/Take.
+
+    Solid line = median over reps; shaded band = min..max over reps.
+    """
+    rows = load_zero_copy(data_folder)
+    if not rows:
+        raise SystemExit("no zero_copy_r*.txt in " + data_folder)
+    labels = list(rows)
     x = np.arange(len(labels))
     series = {
-        "protobuf SHM": [14.9, 30.3, 178.6, 632.9, 1253.9],
-        "Loan / Publish / Take": [17.1, 13.6, 7.9, 10.3, 7.6],
+        "protobuf SHM": ("pb", "#ff7f0e"),
+        "Loan / Publish / Take": ("zc", "#1f77b4"),
     }
-    colors = {"protobuf SHM": "#ff7f0e", "Loan / Publish / Take": "#1f77b4"}
     fig, ax = plt.subplots(figsize=(PAGE_W, 4.4), layout="constrained")
-    for name, ys in series.items():
-        ax.plot(x, ys, "o-", color=colors[name], label=name, linewidth=1.6, markersize=5)
+    for name, (key, color) in series.items():
+        reps = [rows[lab][key] for lab in labels]
+        med = [statistics.median(r) for r in reps]
+        lo = [min(r) for r in reps]
+        hi = [max(r) for r in reps]
+        ax.fill_between(x, lo, hi, color=color, alpha=0.2, linewidth=0)
+        ax.plot(x, med, "o-", color=color, label=name, linewidth=1.6, markersize=5)
     ax.set_xticks(x)
     ax.set_xticklabels(labels)
     ax.set_xlabel("payload")
-    ax.set_ylabel("one-way latency (µs)")
+    ax.set_ylabel("one-way latency p50 (µs, log)")
     ax.set_yscale("log")
-    ax.set_title("Cross-process zero-copy vs protobuf SHM (p50)")
+    ax.set_title("Cross-process zero-copy vs protobuf SHM (median of 3 runs)")
     ax.grid(alpha=0.3)
     ax.legend(fontsize=8)
     ax.margins(y=0.15)
@@ -411,33 +452,51 @@ def plot_summary(d, out):
         ("parameter set", lat("param_latency", ["set", "p50_us"]), False),
         ("cold start", lambda r: r["coldstart"]["median_ms"], False),
     ]
-    fig, axes = plt.subplots(1, 2, figsize=(PAGE_W, 5.6), sharey=True, layout="constrained")
+    baselines = ("fastrtps", "cyclone")
+    fig, axes = plt.subplots(1, 2, figsize=(PAGE_W, 6.8), sharey=True, layout="constrained")
+    nbase = len(baselines)
+    height = 0.8 / nbase
     for ax, mode in zip(axes, MODES):
-        names, vals, cols = [], [], []
+        names = []
+        ratios = {b: [] for b in baselines}
         for title, fn, higher in metrics:
             a = d.med("autolink", mode, fn)
-            b = d.med("ros2", mode, fn)
-            if a is None or b is None or a <= 0 or b <= 0:
+            row = []
+            ok = a is not None and a > 0
+            for b in baselines:
+                other = d.med(b, mode, fn)
+                if not ok or other is None or other <= 0:
+                    row.append(None)
+                else:
+                    row.append((a / other) if higher else (other / a))
+            if all(v is None for v in row):
                 continue
-            ratio = (a / b) if higher else (b / a)  # >1 means autolink better
             names.append(title)
-            vals.append(ratio)
-            cols.append(COLORS["autolink"] if ratio >= 1 else COLORS["ros2"])
+            for b, value in zip(baselines, row):
+                ratios[b].append(value)
         y = np.arange(len(names))
-        ax.barh(y, vals, color=cols)
-        ax.set_xscale("log")
-        ax.set_xlim(0.8, max(vals) * 2.4)
-        ax.axvline(1.0, color="black", lw=1)
+        finite = []
+        for i, b in enumerate(baselines):
+            vals = [np.nan if v is None else v for v in ratios[b]]
+            pos = y - 0.4 + height * (i + 0.5)
+            ax.barh(pos, vals, height, color=COLORS[b], label=NAMES[b])
+            for py, v in zip(pos, vals):
+                if not np.isnan(v):
+                    finite.append(v)
+                    ax.text(v, py, " %.1fx" % v, va="center", fontsize=6)
         ax.set_yticks(y)
         ax.set_yticklabels(names, fontsize=8)
-        if not ax.yaxis_inverted():
-            ax.invert_yaxis()
-        for yy, v in zip(y, vals):
-            ax.text(v, yy, " %.2fx" % v, va="center", fontsize=7)
-        ax.set_title("%s" % MODE_TITLE[mode])
-        ax.set_xlabel("speedup (log), 1× = parity")
+        ax.invert_yaxis()
+        ax.set_xscale("log")
+        if finite:
+            ax.set_xlim(0.8, max(finite) * 3.5)
+        ax.axvline(1.0, color="black", lw=1)
+        ax.set_xlabel("autolink speedup (log), 1× = parity")
+        ax.set_title(MODE_TITLE[mode])
         ax.grid(axis="x", alpha=0.3)
-    fig.suptitle("Speedup versus ROS 2 Fast DDS")
+        if mode == "inproc":
+            ax.legend(fontsize=7, loc="lower right")
+    fig.suptitle("autolink versus Fast DDS and Cyclone DDS")
     save(fig, out, "0_summary.png")
 
 
@@ -456,7 +515,7 @@ def main():
     plot_service(d, args.out)
     plot_action(d, args.out)
     plot_misc(d, args.out)
-    plot_zero_copy(args.out)
+    plot_zero_copy(args.data, args.out)
 
 
 if __name__ == "__main__":

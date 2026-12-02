@@ -257,6 +257,12 @@ bool HybridTransmitter<M>::AcquireMessage(std::shared_ptr<M>& msg) {
 template <typename M>
 LoanedMessage<M> HybridTransmitter<M>::Loan(size_t payload_bytes) {
     if constexpr (message::IsZeroCopy<M>::value) {
+        const std::size_t bytes = message::IsZeroCopyPod<M>::value
+                                      ? sizeof(M)
+                                      : payload_bytes;
+        if (bytes < message::kZeroCopyLoanMinBytes) {
+            return Transmitter<M>::Loan(payload_bytes);
+        }
         std::shared_ptr<ShmTransmitter<M>> shm_tx;
         bool use_shm = false;
         {

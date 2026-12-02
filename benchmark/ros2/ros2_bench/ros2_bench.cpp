@@ -577,7 +577,7 @@ int main(int argc, char** argv) {
             const std::string label =
                 args.label.empty() ? (args.ipc ? "ros2_ipc" : "ros2") : args.label;
             EmitResult(args, runner.RunAll("ros2", args.mode, label));
-            if (args.role == "client") {
+-            if (args.role == "client") {
                 Msg req, resp;
                 req.seq = kCtlShutdown;
                 driver.CallCtl(req, &resp, 2000);

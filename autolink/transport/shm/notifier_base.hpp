@@ -34,6 +34,11 @@ public:
     virtual void Shutdown() = 0;
     virtual bool Notify(const ReadableInfo& info) = 0;
     virtual bool Listen(int timeout_ms, ReadableInfo* info) = 0;
+    // Non-blocking pop. Default is Listen(0); notifiers with a local ring
+    // override this so a drain loop does not spin when the ring is empty.
+    virtual bool TryListen(ReadableInfo* info) {
+        return Listen(0, info);
+    }
     // Optional: hint which channel_id this process subscribes to so notifiers
     // can perform targeted wakeups instead of waking unrelated processes.
     virtual void RegisterChannel(uint64_t channel_id) {

@@ -305,6 +305,10 @@ bool ShmTransmitter<M>::Transmit(const M& msg, const MessageInfo& msg_info) {
         }
 
         ADEBUG << "block index: " << wb.index;
+        // POD Write() is the automatic path: one memcpy into the block, and
+        // the reader aliases that block. Explicit Loan() is only faster once
+        // the payload reaches message::kZeroCopyLoanMinBytes, because the
+        // caller fills the chunk in place.
         if constexpr (message::IsZeroCopyPod<M>::value) {
             std::memcpy(wb.buf, &msg, sizeof(M));
         } else {

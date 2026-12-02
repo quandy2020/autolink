@@ -28,6 +28,27 @@
 namespace autolink {
 namespace croutine {
 
+// One wakeup may deliver a burst. Handle a batch before yielding so each
+// message does not pay a full coroutine switch. A full batch yields READY
+// so other routines still run; an empty queue parks in DATA_WAIT.
+constexpr int kRoutineDrainBatch = 64;
+
+template <typename Fetch>
+void DrainFetched(Fetch&& fetch) {
+    for (;;) {
+        CRoutine::GetCurrentRoutine()->set_state(RoutineState::DATA_WAIT);
+        int drained = 0;
+        while (drained < kRoutineDrainBatch && fetch()) {
+            ++drained;
+        }
+        if (drained == kRoutineDrainBatch) {
+            CRoutine::Yield(RoutineState::READY);
+        } else {
+            CRoutine::Yield();
+        }
+    }
+}
+
 class RoutineFactory
 {
 public:
@@ -55,16 +76,13 @@ RoutineFactory CreateRoutineFactory(
     factory.create_routine = [=]() {
         return [=]() {
             std::shared_ptr<M0> msg;
-            for (;;) {
-                CRoutine::GetCurrentRoutine()->set_state(
-                    RoutineState::DATA_WAIT);
-                if (dv->TryFetch(msg)) {
-                    f(msg);
-                    CRoutine::Yield(RoutineState::READY);
-                } else {
-                    CRoutine::Yield();
+            DrainFetched([&]() {
+                if (!dv->TryFetch(msg)) {
+                    return false;
                 }
-            }
+                f(msg);
+                return true;
+            });
         };
     };
     return factory;
@@ -79,16 +97,13 @@ RoutineFactory CreateRoutineFactory(
         return [=]() {
             std::shared_ptr<M0> msg0;
             std::shared_ptr<M1> msg1;
-            for (;;) {
-                CRoutine::GetCurrentRoutine()->set_state(
-                    RoutineState::DATA_WAIT);
-                if (dv->TryFetch(msg0, msg1)) {
-                    f(msg0, msg1);
-                    CRoutine::Yield(RoutineState::READY);
-                } else {
-                    CRoutine::Yield();
+            DrainFetched([&]() {
+                if (!dv->TryFetch(msg0, msg1)) {
+                    return false;
                 }
-            }
+                f(msg0, msg1);
+                return true;
+            });
         };
     };
     return factory;
@@ -104,16 +119,13 @@ RoutineFactory CreateRoutineFactory(
             std::shared_ptr<M0> msg0;
             std::shared_ptr<M1> msg1;
             std::shared_ptr<M2> msg2;
-            for (;;) {
-                CRoutine::GetCurrentRoutine()->set_state(
-                    RoutineState::DATA_WAIT);
-                if (dv->TryFetch(msg0, msg1, msg2)) {
-                    f(msg0, msg1, msg2);
-                    CRoutine::Yield(RoutineState::READY);
-                } else {
-                    CRoutine::Yield();
+            DrainFetched([&]() {
+                if (!dv->TryFetch(msg0, msg1, msg2)) {
+                    return false;
                 }
-            }
+                f(msg0, msg1, msg2);
+                return true;
+            });
         };
     };
     return factory;
@@ -130,16 +142,13 @@ RoutineFactory CreateRoutineFactory(
             std::shared_ptr<M1> msg1;
             std::shared_ptr<M2> msg2;
             std::shared_ptr<M3> msg3;
-            for (;;) {
-                CRoutine::GetCurrentRoutine()->set_state(
-                    RoutineState::DATA_WAIT);
-                if (dv->TryFetch(msg0, msg1, msg2, msg3)) {
-                    f(msg0, msg1, msg2, msg3);
-                    CRoutine::Yield(RoutineState::READY);
-                } else {
-                    CRoutine::Yield();
+            DrainFetched([&]() {
+                if (!dv->TryFetch(msg0, msg1, msg2, msg3)) {
+                    return false;
                 }
-            }
+                f(msg0, msg1, msg2, msg3);
+                return true;
+            });
         };
     };
     return factory;

@@ -169,74 +169,82 @@ void ShmDispatcher::OnArenaMessage(uint64_t channel_id,
 }
 
 void ShmDispatcher::ThreadFunc() {
-    ReadableInfo readable_info;
-    while (!is_shutdown_.load()) {
-        if (!notifier_->Listen(100, &readable_info)) {
-            ADEBUG << "listen failed.";
-            continue;
-        }
-
+    auto dispatch = [this](const ReadableInfo& readable_info) {
         if (readable_info.host_id() != host_id_) {
             ADEBUG << "shm readable info from other host.";
-            continue;
+            return;
         }
 
         uint64_t channel_id = readable_info.channel_id();
         int32_t block_index = readable_info.block_index();
         int32_t arena_block_index = readable_info.arena_block_index();
 
-        {
-            ReadLockGuard<AtomicRWLock> lock(segments_lock_);
-            if (segments_.count(channel_id) == 0) {
-                continue;
-            }
+        ReadLockGuard<AtomicRWLock> lock(segments_lock_);
+        if (segments_.count(channel_id) == 0) {
+            return;
+        }
 
-            if (block_index != -1) {
-                // check block index
-                if (previous_indexes_.count(channel_id) == 0) {
-                    previous_indexes_[channel_id] = UINT32_MAX;
-                }
-                uint32_t& previous_index = previous_indexes_[channel_id];
-                if (block_index != 0 && previous_index != UINT32_MAX) {
-                    if (block_index == previous_index) {
-                        ADEBUG << "Receive SAME index " << block_index
-                               << " of channel " << channel_id;
-                    } else if (block_index < previous_index) {
-                        ADEBUG << "Receive PREVIOUS message. last: "
-                               << previous_index << ", now: " << block_index;
-                    } else if (block_index - previous_index > 1) {
-                        ADEBUG
-                            << "Receive JUMP message. last: " << previous_index
-                            << ", now: " << block_index;
-                    }
-                }
-                previous_index = block_index;
-                ReadMessage(channel_id, block_index, readable_info.block_gen());
+        if (block_index != -1) {
+            if (previous_indexes_.count(channel_id) == 0) {
+                previous_indexes_[channel_id] = UINT32_MAX;
             }
+            uint32_t& previous_index = previous_indexes_[channel_id];
+            if (block_index != 0 && previous_index != UINT32_MAX) {
+                if (block_index == previous_index) {
+                    ADEBUG << "Receive SAME index " << block_index
+                           << " of channel " << channel_id;
+                } else if (block_index < previous_index) {
+                    ADEBUG << "Receive PREVIOUS message. last: "
+                           << previous_index << ", now: " << block_index;
+                } else if (block_index - previous_index > 1) {
+                    ADEBUG << "Receive JUMP message. last: " << previous_index
+                           << ", now: " << block_index;
+                }
+            }
+            previous_index = block_index;
+            ReadMessage(channel_id, block_index, readable_info.block_gen());
+        }
 
-            if (arena_block_index != -1) {
-                if (arena_previous_indexes_.count(channel_id) == 0) {
-                    arena_previous_indexes_[channel_id] = UINT32_MAX;
+        if (arena_block_index != -1) {
+            if (arena_previous_indexes_.count(channel_id) == 0) {
+                arena_previous_indexes_[channel_id] = UINT32_MAX;
+            }
+            uint32_t& arena_previous_index =
+                arena_previous_indexes_[channel_id];
+            if (arena_block_index != 0 && arena_previous_index != UINT32_MAX) {
+                if (arena_block_index == arena_previous_index) {
+                    ADEBUG << "Receive SAME index " << arena_block_index
+                           << " of channel " << channel_id;
+                } else if (arena_block_index < arena_previous_index) {
+                    ADEBUG << "Receive PREVIOUS message. last: "
+                           << arena_previous_index
+                           << ", now: " << arena_block_index;
+                } else if (arena_block_index - arena_previous_index > 1) {
+                    ADEBUG << "Receive JUMP message. last: "
+                           << arena_previous_index
+                           << ", now: " << arena_block_index;
                 }
-                uint32_t& arena_previous_index =
-                    arena_previous_indexes_[channel_id];
-                if (arena_block_index != 0 &&
-                    arena_previous_index != UINT32_MAX) {
-                    if (arena_block_index == arena_previous_index) {
-                        ADEBUG << "Receive SAME index " << arena_block_index
-                               << " of channel " << channel_id;
-                    } else if (arena_block_index < arena_previous_index) {
-                        ADEBUG << "Receive PREVIOUS message. last: "
-                               << arena_previous_index
-                               << ", now: " << arena_block_index;
-                    } else if (arena_block_index - arena_previous_index > 1) {
-                        ADEBUG << "Receive JUMP message. last: "
-                               << arena_previous_index
-                               << ", now: " << arena_block_index;
-                    }
-                }
-                arena_previous_index = arena_block_index;
-                ReadArenaMessage(channel_id, arena_block_index);
+            }
+            arena_previous_index = arena_block_index;
+            ReadArenaMessage(channel_id, arena_block_index);
+        }
+    };
+
+    ReadableInfo readable_info;
+    while (!is_shutdown_.load()) {
+        if (!notifier_->Listen(100, &readable_info)) {
+            ADEBUG << "listen failed.";
+            continue;
+        }
+        // One wakeup can cover a burst. Drain the notifier ring before sleeping
+        // again so the 4096-slot buffer is not lapped by the publisher.
+        for (;;) {
+            dispatch(readable_info);
+            if (is_shutdown_.load()) {
+                return;
+            }
+            if (!notifier_->TryListen(&readable_info)) {
+                break;
             }
         }
     }

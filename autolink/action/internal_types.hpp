@@ -46,6 +46,15 @@ inline std::size_t VarintSize64(uint64_t value) noexcept {
     return size;
 }
 
+inline uint8_t* WriteVarint64(uint8_t* p, uint64_t value) noexcept {
+    while (value >= 0x80ULL) {
+        *p++ = static_cast<uint8_t>(value | 0x80ULL);
+        value >>= 7;
+    }
+    *p++ = static_cast<uint8_t>(value);
+    return p;
+}
+
 // Proto3 int32/int64 field with field number in [1, 15] (1-byte tag).
 inline std::size_t Int64FieldSize(int64_t value) noexcept {
     return value == 0 ? 0 : 1 + VarintSize64(static_cast<uint64_t>(value));
@@ -467,6 +476,45 @@ public:
         }
         return wire::kGoalUuidFieldWireSize +
                wire::BytesFieldSize(static_cast<std::size_t>(payload_size));
+    }
+
+    // Same bytes as proto::FeedbackMessage, written straight into the SHM
+    // block: 20-byte goal_id field, then the feedback payload. Skips the
+    // temporary protobuf and the intermediate feedback string.
+    bool SerializeToArray(void* data, int size) const {
+        if (size < 0 || (data == nullptr && size != 0)) {
+            return false;
+        }
+        const int payload = message::ByteSize(feedback);
+        if (payload < 0) {
+            return EnvelopeSerializer<
+                FeedbackMessage<ActionT>,
+                proto::FeedbackMessage>::SerializeToArray(data, size);
+        }
+        const auto payload_n = static_cast<std::size_t>(payload);
+        const bool has_payload = payload_n > 0;
+        const std::size_t total =
+            wire::kGoalUuidFieldWireSize +
+            (has_payload ? (1 + wire::VarintSize64(payload_n) + payload_n)
+                         : 0);
+        if (total > static_cast<std::size_t>(size)) {
+            return false;
+        }
+        auto* p = static_cast<uint8_t*>(data);
+        *p++ = 0x0A;
+        *p++ = 18;
+        *p++ = 0x0A;
+        *p++ = static_cast<uint8_t>(UUID_SIZE);
+        std::memcpy(p, goal_id.data(), UUID_SIZE);
+        p += UUID_SIZE;
+        if (has_payload) {
+            *p++ = 0x12;
+            p = wire::WriteVarint64(p, payload_n);
+            if (!message::SerializeToArray(feedback, p, payload)) {
+                return false;
+            }
+        }
+        return true;
     }
 };
 

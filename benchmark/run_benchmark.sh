@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the autolink vs ROS 2 (Humble, rmw_fastrtps_cpp) benchmark matrix.
+# Runs the autolink vs ROS 2 (Humble, rmw_cyclonedds_cpp) benchmark matrix.
 #
 # Run it INSIDE the (preferably isolated) autonomy docker container after
 # build_in_container.sh:
@@ -38,6 +38,8 @@ source "$BUILD/ros2_ws/install/setup.bash"
 set -u
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-77}"
 export ROS_LOCALHOST_ONLY=1
+export RMW_IMPLEMENTATION="${RMW_IMPLEMENTATION:-rmw_cyclonedds_cpp}"
+LABELS="${LABELS:-autolink,ros2,ros2_ipc}"
 
 # Stops stray benchmark processes and wipes all System V / POSIX shared memory
 # so that no stale autolink topology/segments or Fast DDS ports from an earlier
@@ -49,7 +51,7 @@ cleanup() {
   pkill -x ros2_bench 2>/dev/null
   sleep 2
   ipcrm --all=shm 2>/dev/null; ipcrm --all=sem 2>/dev/null; ipcrm --all=msg 2>/dev/null
-  rm -f /dev/shm/fastrtps_* /dev/shm/sem.fastrtps_* 2>/dev/null
+  rm -f /dev/shm/fastrtps_* /dev/shm/sem.fastrtps_* /dev/shm/cyclonedds_* 2>/dev/null
   sleep 1
 }
 trap cleanup EXIT
@@ -113,11 +115,13 @@ with open(base + ".json", "w") as f:
 EOF
 }
 
+want() { [[ ",$LABELS," == *",$1,"* ]]; }
+
 for rep in $(seq 1 "$REPS"); do
-  run_one "$AUTOLINK_BIN" autolink inproc "$rep"
-  run_one "$ROS2_BIN"     ros2     inproc "$rep"
-  run_one "$ROS2_BIN"     ros2_ipc inproc "$rep" --ipc
-  run_one "$AUTOLINK_BIN" autolink xproc  "$rep"
-  run_one "$ROS2_BIN"     ros2     xproc  "$rep"
+  want autolink && run_one "$AUTOLINK_BIN" autolink inproc "$rep"
+  want ros2     && run_one "$ROS2_BIN"     ros2     inproc "$rep"
+  want ros2_ipc && run_one "$ROS2_BIN"     ros2_ipc inproc "$rep" --ipc
+  want autolink && run_one "$AUTOLINK_BIN" autolink xproc  "$rep"
+  want ros2     && run_one "$ROS2_BIN"     ros2     xproc  "$rep"
 done
 echo "results in $RESULTS"

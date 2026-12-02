@@ -85,6 +85,10 @@ struct IsZeroCopy {
         IsZeroCopyPod<T>::value || IsZeroCopyBuffer<T>::value;
 };
 
+// Below this size a memcpy into the SHM block is faster than the loan CAS.
+// At and above it, Writer::Loan writes the payload in place.
+constexpr std::size_t kZeroCopyLoanMinBytes = 64 * 1024;
+
 // avoid potential ODR violation
 template <typename T>
 constexpr bool HasSerializer<T>::value;
