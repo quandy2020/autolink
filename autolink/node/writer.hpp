@@ -105,6 +105,19 @@ public:
      */
     std::shared_ptr<MessageT> AcquireMessage();
 
+    /**
+     * @brief iceoryx-style zero-copy Loan: borrow a writable sample directly
+     *        in shared memory (for trivially-copyable POD types or
+     *        autolink::message::ZeroCopyBuffer). Commit via Publish().
+     */
+    transport::LoanedMessage<MessageT> Loan(size_t payload_bytes = 0);
+
+    /**
+     * @brief Commit and publish a previously Loan()ed message with zero copies
+     *        and zero serialization.
+     */
+    bool Publish(transport::LoanedMessage<MessageT>&& loan);
+
 private:
     void JoinTheTopology();
     void LeaveTheTopology();
@@ -187,11 +200,9 @@ void Writer<MessageT>::JoinTheTopology() {
     for (auto& reader : readers) {
         transmitter_->Enable(reader);
     }
-    // Eager-enable SHM/INTRA so publishers (Argus) can Write before Autoviz
-    // subscribes; otherwise every early Write returns false and traj/clouds
-    // appear empty until a late reader joins.
-    transmitter_->Enable();
-
+    // Transports are enabled on demand in Enable(reader) as peers join
+    // (same-process -> INTRA, cross-process -> SHM). Avoids allocating unused
+    // SHM segments for in-process-only or 0-subscriber channels.
     channel_manager_->Join(this->role_attr_, proto::RoleType::ROLE_WRITER,
                            message::HasSerializer<MessageT>::value);
 }
@@ -255,6 +266,21 @@ std::shared_ptr<MessageT> Writer<MessageT>::AcquireMessage() {
         m = std::make_shared<MessageT>();
         return m;
     }
+}
+
+template <typename MessageT>
+transport::LoanedMessage<MessageT> Writer<MessageT>::Loan(
+    size_t payload_bytes) {
+    if (!WriterBase::IsInit() || transmitter_ == nullptr) {
+        return transport::LoanedMessage<MessageT>();
+    }
+    return transmitter_->Loan(payload_bytes);
+}
+
+template <typename MessageT>
+bool Writer<MessageT>::Publish(transport::LoanedMessage<MessageT>&& loan) {
+    RETURN_VAL_IF(!WriterBase::IsInit() || transmitter_ == nullptr, false);
+    return transmitter_->Publish(std::move(loan));
 }
 
 }  // namespace autolink

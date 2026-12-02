@@ -32,8 +32,8 @@ class ReadableInfo
 public:
     ReadableInfo();
     ReadableInfo(uint64_t host_id, int32_t block_index, uint64_t channel_id,
-                 int32_t arena_block_index = -1);
-    virtual ~ReadableInfo();
+                 int32_t arena_block_index = -1, uint64_t block_gen = 0);
+    ~ReadableInfo();
 
     ReadableInfo& operator=(const ReadableInfo& other);
 
@@ -69,6 +69,13 @@ public:
         channel_id_ = channel_id;
     }
 
+    uint64_t block_gen() const {
+        return block_gen_;
+    }
+    void set_block_gen(uint64_t block_gen) {
+        block_gen_ = block_gen;
+    }
+
     static const size_t kSize;
 
 private:
@@ -76,6 +83,7 @@ private:
     int32_t block_index_;
     int32_t arena_block_index_;
     uint64_t channel_id_;
+    uint64_t block_gen_;
 };
 
 }  // namespace transport

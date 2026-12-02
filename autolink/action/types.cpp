@@ -16,51 +16,80 @@
 
 #include "autolink/action/types.hpp"
 
-#include <iomanip>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <functional>
 #include <random>
-#include <sstream>
 #include <string>
+#include <thread>
 
 namespace autolink {
 namespace action {
 
 std::string ToString(const GoalUUID& goal_id) {
-    std::ostringstream oss;
-    oss << std::hex << std::setfill('0');
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(36, '-');
+    size_t pos = 0;
     for (size_t i = 0; i < goal_id.size(); ++i) {
         if (i == 4 || i == 6 || i == 8 || i == 10) {
-            oss << '-';
+            ++pos;  // '-' already initialized
         }
-        oss << std::setw(2) << static_cast<unsigned int>(goal_id[i]);
+        const uint8_t b = goal_id[i];
+        out[pos++] = kHex[b >> 4];
+        out[pos++] = kHex[b & 0x0F];
     }
-    return oss.str();
+    return out;
 }
 
+namespace {
+
+std::mt19937_64& ThreadLocalUuidEngine() {
+    static std::atomic<uint64_t> thread_counter{0};
+    thread_local std::mt19937_64 engine = []() {
+        std::random_device rd;
+        const uint64_t s1 =
+            (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+        const uint64_t s2 = static_cast<uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        const uint64_t s3 =
+            static_cast<uint64_t>(
+                std::hash<std::thread::id>{}(std::this_thread::get_id())) ^
+            (thread_counter.fetch_add(1, std::memory_order_relaxed) *
+             0x9e3779b97f4a7c15ULL);
+        std::seed_seq seq{
+            static_cast<uint32_t>(s1), static_cast<uint32_t>(s1 >> 32),
+            static_cast<uint32_t>(s2), static_cast<uint32_t>(s2 >> 32),
+            static_cast<uint32_t>(s3), static_cast<uint32_t>(s3 >> 32)};
+        return std::mt19937_64(seq);
+    }();
+    return engine;
+}
+
+}  // namespace
+
 GoalUUID GenerateGoalUUID() {
-    GoalUUID uuid;
-    static std::random_device rd;
-    static std::mt19937 gen(rd());
-    static std::uniform_int_distribution<uint8_t> dis(0, 255);
+    auto& gen = ThreadLocalUuidEngine();
+    const uint64_t hi = gen();
+    const uint64_t lo = gen();
 
-    // Generate random UUID
-    for (size_t i = 0; i < uuid.size(); ++i) {
-        uuid[i] = dis(gen);
-    }
+    GoalUUID uuid{};
+    std::memcpy(uuid.data(), &hi, sizeof(hi));
+    std::memcpy(uuid.data() + sizeof(hi), &lo, sizeof(lo));
 
-    // Set version (4) and variant bits according to RFC 4122
-    uuid[6] = (uuid[6] & 0x0F) | 0x40;  // Version 4
-    uuid[8] = (uuid[8] & 0x3F) | 0x80;  // Variant 10
+    // Set version (4) and variant bits according to RFC 4122.
+    uuid[6] = static_cast<uint8_t>((uuid[6] & 0x0F) | 0x40);  // Version 4
+    uuid[8] = static_cast<uint8_t>((uuid[8] & 0x3F) | 0x80);  // Variant 10
 
     return uuid;
 }
 
 bool IsValidGoalUUID(const GoalUUID& goal_id) {
-    for (const auto& byte : goal_id) {
-        if (byte != 0) {
-            return true;
-        }
-    }
-    return false;
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+    std::memcpy(&lo, goal_id.data(), sizeof(lo));
+    std::memcpy(&hi, goal_id.data() + sizeof(lo), sizeof(hi));
+    return (lo | hi) != 0;
 }
 
 std::string ToString(GoalStatus status) {
@@ -93,6 +122,20 @@ std::string ToString(ResultCode code) {
             return "CANCELED";
         case ResultCode::ABORTED:
             return "ABORTED";
+    }
+    return "INVALID(" + std::to_string(static_cast<int>(code)) + ")";
+}
+
+std::string ToString(CancelGoalErrorCode code) {
+    switch (code) {
+        case CancelGoalErrorCode::ERROR_NONE:
+            return "ERROR_NONE";
+        case CancelGoalErrorCode::ERROR_REJECTED:
+            return "ERROR_REJECTED";
+        case CancelGoalErrorCode::ERROR_UNKNOWN_GOAL_ID:
+            return "ERROR_UNKNOWN_GOAL_ID";
+        case CancelGoalErrorCode::ERROR_GOAL_TERMINATED:
+            return "ERROR_GOAL_TERMINATED";
     }
     return "INVALID(" + std::to_string(static_cast<int>(code)) + ")";
 }

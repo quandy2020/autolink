@@ -25,6 +25,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "autolink/base/atomic_rw_lock.hpp"
 #include "autolink/common/log.hpp"
 #include "autolink/common/types.hpp"
 #include "autolink/message/message_traits.hpp"
@@ -34,6 +35,94 @@
 #include "autolink/service_discovery/topology_manager.hpp"
 
 namespace autolink {
+
+namespace internal {
+
+// Shares a single Receiver<Response> per response channel within a process and
+// routes incoming responses directly to the target Client in O(1) via
+// msg_info.spare_id() (= client writer_id_). Avoids N-way broadcast fanout and
+// N-way duplicate SHM deserialization when N clients call the same Service.
+template <typename Response>
+class ClientResponseRouter
+{
+public:
+    using ResponseCb = std::function<void(const std::shared_ptr<Response>&,
+                                          const transport::MessageInfo&)>;
+
+    struct ChannelEntry {
+        std::shared_ptr<transport::Receiver<Response>> receiver;
+        base::AtomicRWLock lock;
+        std::unordered_map<uint64_t, ResponseCb> clients;
+    };
+
+    static ClientResponseRouter& Instance() {
+        static auto* inst = new ClientResponseRouter();
+        return *inst;
+    }
+
+    std::shared_ptr<ChannelEntry> Register(const proto::RoleAttributes& role,
+                                           uint64_t writer_id_hash,
+                                           ResponseCb cb) {
+        std::shared_ptr<ChannelEntry> entry;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto& weak = channels_[role.channel_name()];
+            entry = weak.lock();
+            if (!entry) {
+                entry = std::make_shared<ChannelEntry>();
+                std::weak_ptr<ChannelEntry> weak_entry = entry;
+                entry->receiver = transport::Transport::Instance()
+                                      ->CreateReceiver<Response>(
+                                          role,
+                                          [weak_entry](
+                                              const std::shared_ptr<Response>& resp,
+                                              const transport::MessageInfo& info,
+                                              const proto::RoleAttributes&) {
+                                              auto e = weak_entry.lock();
+                                              if (!e) return;
+                                              ResponseCb target;
+                                              {
+                                                  base::ReadLockGuard<
+                                                      base::AtomicRWLock>
+                                                      rlk(e->lock);
+                                                  auto it = e->clients.find(
+                                                      info.spare_id()
+                                                          .HashValue());
+                                                  if (it == e->clients.end()) {
+                                                      return;
+                                                  }
+                                                  target = it->second;
+                                              }
+                                              if (target) target(resp, info);
+                                          },
+                                          proto::OptionalMode::HYBRID);
+                if (!entry->receiver) {
+                    return nullptr;
+                }
+                entry->receiver->Enable();
+                weak = entry;
+            }
+        }
+        {
+            base::WriteLockGuard<base::AtomicRWLock> wlk(entry->lock);
+            entry->clients[writer_id_hash] = std::move(cb);
+        }
+        return entry;
+    }
+
+    void Unregister(const std::shared_ptr<ChannelEntry>& entry,
+                    uint64_t writer_id_hash) {
+        if (!entry) return;
+        base::WriteLockGuard<base::AtomicRWLock> wlk(entry->lock);
+        entry->clients.erase(writer_id_hash);
+    }
+
+private:
+    std::mutex mu_;
+    std::unordered_map<std::string, std::weak_ptr<ChannelEntry>> channels_;
+};
+
+}  // namespace internal
 
 /**
  * @class Client
@@ -123,6 +212,16 @@ public:
     bool RetransmitRequest(const SharedRequest& request);
 
     /**
+     * @brief Remove a previously tracked pending request by pointer identity.
+     *
+     * Useful when a caller times out or abandons waiting for a deferred
+     * response so pending_requests_ does not accumulate stale entries.
+     *
+     * @return True if an entry was found and removed.
+     */
+    bool RemovePendingRequest(const SharedRequest& request);
+
+    /**
      * @brief Send Request object asynchronously
      */
     SharedFuture AsyncSendRequest(const Request& request);
@@ -175,7 +274,7 @@ private:
                         const transport::MessageInfo& request_info);
 
     bool IsInit(void) const {
-        return response_receiver_ != nullptr;
+        return response_router_entry_ != nullptr;
     }
 
     void JoinTheTopology();
@@ -196,7 +295,9 @@ private:
         callback_state_;  ///< Fresh gate per Init; old callbacks stay closed.
 
     std::shared_ptr<transport::Transmitter<Request>> request_transmitter_;
-    std::shared_ptr<transport::Receiver<Response>> response_receiver_;
+    std::shared_ptr<
+        typename internal::ClientResponseRouter<Response>::ChannelEntry>
+        response_router_entry_;
     std::string request_channel_;
     std::string response_channel_;
 
@@ -230,7 +331,9 @@ void Client<Request, Response>::Destroy() {
         std::lock_guard<std::mutex> lock(pending_requests_mutex_);
         pending_requests_.clear();
     }
-    response_receiver_.reset();
+    internal::ClientResponseRouter<Response>::Instance().Unregister(
+        response_router_entry_, writer_id_.HashValue());
+    response_router_entry_.reset();
     request_transmitter_.reset();
     channel_manager_ = nullptr;
 }
@@ -275,16 +378,10 @@ bool Client<Request, Response>::Init() {
     channel_id = common::GlobalData::RegisterChannel(response_channel_);
     role.set_channel_id(channel_id);
     role.set_message_type(message::MessageType<Response>());
-    response_receiver_ = transport->CreateReceiver<Response>(
-        role,
-        [callback = response_callback_](const std::shared_ptr<Response>& response,
-            const transport::MessageInfo& message_info,
-            const proto::RoleAttributes& reader_attr) {
-            (void)reader_attr;
-            callback(response, message_info);
-        },
-        proto::OptionalMode::HYBRID);
-    if (response_receiver_ == nullptr) {
+    response_router_entry_ =
+        internal::ClientResponseRouter<Response>::Instance().Register(
+            role, writer_id_.HashValue(), response_callback_);
+    if (response_router_entry_ == nullptr) {
         AERROR << "Create response sub failed.";
         std::lock_guard<std::recursive_mutex> lock(callback_state_->mutex);
         callback_state_->owner = nullptr;
@@ -292,7 +389,9 @@ bool Client<Request, Response>::Init() {
         return false;
     }
     response_reader_attr_.CopyFrom(role);
-    response_reader_attr_.set_id(response_receiver_->id().HashValue());
+    // Unique per-client id so Service's HybridTransmitter tracks each client
+    // independently in receivers_[mode] when clients join/leave.
+    response_reader_attr_.set_id(writer_id_.HashValue());
 
     channel_manager_ =
         service_discovery::TopologyManager::Instance()->channel_manager();
@@ -332,11 +431,8 @@ void Client<Request, Response>::JoinTheTopology() {
     channel_manager_->Join(request_writer_attr_, proto::RoleType::ROLE_WRITER,
                            message::HasSerializer<Request>::value);
 
-    std::vector<proto::RoleAttributes> writers;
-    channel_manager_->GetWritersOfChannel(response_channel_, &writers);
-    for (auto& writer : writers) {
-        response_receiver_->Enable(writer);
-    }
+    // Shared response receiver is already wildcard-enabled once; just announce
+    // this client's reader role so the Service enables INTRA/SHM toward us.
     channel_manager_->Join(response_reader_attr_, proto::RoleType::ROLE_READER,
                            message::HasSerializer<Response>::value);
 }
@@ -367,15 +463,6 @@ void Client<Request, Response>::OnChannelChange(
             request_transmitter_->Disable(peer);
         }
         return;
-    }
-
-    if (peer.channel_name() == response_channel_ &&
-        change_msg.role_type() == proto::RoleType::ROLE_WRITER) {
-        if (operate_type == proto::OperateType::OPT_JOIN) {
-            response_receiver_->Enable(peer);
-        } else {
-            response_receiver_->Disable(peer);
-        }
     }
 }
 
@@ -459,6 +546,23 @@ bool Client<Request, Response>::RetransmitRequest(const SharedRequest& request) 
 }
 
 template <typename Request, typename Response>
+bool Client<Request, Response>::RemovePendingRequest(
+    const SharedRequest& request) {
+    if (!request) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(pending_requests_mutex_);
+    for (auto it = pending_requests_.begin(); it != pending_requests_.end();
+         ++it) {
+        if (std::get<3>(it->second) == request) {
+            pending_requests_.erase(it);
+            return true;
+        }
+    }
+    return false;
+}
+
+template <typename Request, typename Response>
 bool Client<Request, Response>::ServiceIsReady() const {
     auto* topology = service_discovery::TopologyManager::Instance();
     const bool has_request_reader =
@@ -479,21 +583,28 @@ void Client<Request, Response>::HandleResponse(
     const std::shared_ptr<Response>& response,
     const transport::MessageInfo& request_header) {
     ADEBUG << "client recv response.";
-    std::lock_guard<std::mutex> lock(pending_requests_mutex_);
-    if (request_header.spare_id() != writer_id_) {
-        return;
+    SharedPromise call_promise;
+    CallbackType callback;
+    SharedFuture future;
+    {
+        std::lock_guard<std::mutex> lock(pending_requests_mutex_);
+        if (request_header.spare_id() != writer_id_) {
+            return;
+        }
+        uint64_t sequence_number = request_header.seq_num();
+        auto it = this->pending_requests_.find(sequence_number);
+        if (it == this->pending_requests_.end()) {
+            return;
+        }
+        call_promise = std::get<0>(it->second);
+        callback = std::get<1>(it->second);
+        future = std::get<2>(it->second);
+        this->pending_requests_.erase(it);
     }
-    uint64_t sequence_number = request_header.seq_num();
-    if (this->pending_requests_.count(sequence_number) == 0) {
-        return;
-    }
-    auto tuple = this->pending_requests_[sequence_number];
-    auto call_promise = std::get<0>(tuple);
-    auto callback = std::get<1>(tuple);
-    auto future = std::get<2>(tuple);
-    this->pending_requests_.erase(sequence_number);
     call_promise->set_value(response);
-    callback(future);
+    if (callback) {
+        callback(future);
+    }
 }
 
 }  // namespace autolink

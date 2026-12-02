@@ -28,6 +28,7 @@
 #include "autolink/message/protobuf_traits.hpp"
 #include "autolink/message/py_message_traits.hpp"
 #include "autolink/message/raw_message_traits.hpp"
+#include "autolink/message/zero_copy_buffer.hpp"
 #include "google/protobuf/message.h"
 
 namespace autolink {
@@ -54,6 +55,34 @@ public:
     static constexpr bool value =
         HasSerializeToString<T>::value && HasParseFromString<T>::value &&
         HasSerializeToArray<T>::value && HasParseFromArray<T>::value;
+};
+
+// Zero-copy message traits (iceoryx-style zero-serialization SHM path):
+//  - IsZeroCopyPod<T>: trivially copyable standard-layout structs stored
+//    in-place inside SHM chunks and passed to readers via aliasing shared_ptr.
+//  - IsZeroCopyBuffer<T>: dynamic-size ZeroCopyBuffer stored inline in SHM.
+template <typename T>
+struct IsZeroCopyPod {
+    using Decayed = typename std::decay<T>::type;
+    static constexpr bool value =
+        std::is_trivially_copyable<Decayed>::value &&
+        std::is_standard_layout<Decayed>::value &&
+        !std::is_base_of<google::protobuf::Message, Decayed>::value &&
+        !std::is_same<Decayed, RawMessage>::value &&
+        !std::is_same<Decayed, PyMessageWrap>::value &&
+        !std::is_same<Decayed, ZeroCopyBuffer>::value;
+};
+
+template <typename T>
+struct IsZeroCopyBuffer {
+    static constexpr bool value =
+        std::is_same<typename std::decay<T>::type, ZeroCopyBuffer>::value;
+};
+
+template <typename T>
+struct IsZeroCopy {
+    static constexpr bool value =
+        IsZeroCopyPod<T>::value || IsZeroCopyBuffer<T>::value;
 };
 
 // avoid potential ODR violation

@@ -22,13 +22,13 @@
 namespace autolink {
 namespace transport {
 
-class Block
+class alignas(64) Block
 {
     friend class Segment;
 
 public:
     Block();
-    virtual ~Block();
+    ~Block();
 
     uint64_t msg_size() const {
         return msg_size_;
@@ -44,21 +44,34 @@ public:
         msg_info_size_ = msg_info_size;
     }
 
+    uint64_t generation() const {
+        return generation_.load(std::memory_order_acquire);
+    }
+
     static const int32_t kRWLockFree;
     static const int32_t kWriteExclusive;
     static const int32_t kMaxTryLockTimes;
 
 private:
     bool TryLockForWrite();
-    bool TryLockForRead();
-    void ReleaseWriteLock();
+    bool TryLockForRead(uint64_t expected_gen = 0);
+    // Releases exclusive write lock; when `published` is true, bumps generation_
+    // so readers can detect ABA/wrap-around in O(1). Returns new generation.
+    uint64_t ReleaseWriteLock(bool published = true);
+    // Atomically converts an exclusive write lock (-1) into a published read
+    // lock (+1) while bumping generation_, enabling zero-copy handoff to
+    // in-process subscribers without any overwrite window.
+    uint64_t ConvertWriteToReadLock();
     void ReleaseReadLock();
 
     std::atomic<int32_t> lock_num_ = {0};
+    std::atomic<uint64_t> generation_ = {0};
 
     uint64_t msg_size_;
     uint64_t msg_info_size_;
 };
+
+static_assert(sizeof(Block) <= 1024, "Block must fit within ShmConf::BLOCK_SIZE");
 
 }  // namespace transport
 }  // namespace autolink

@@ -23,6 +23,7 @@
 #include "autolink/event/perf_event_cache.hpp"
 #include "autolink/transport/common/endpoint.hpp"
 #include "autolink/transport/message/message_info.hpp"
+#include "autolink/transport/shm/loaned_message.hpp"
 
 namespace autolink {
 namespace transport {
@@ -50,6 +51,37 @@ public:
     virtual bool Transmit(const MessagePtr& msg);
     virtual bool Transmit(const MessagePtr& msg,
                           const MessageInfo& msg_info) = 0;
+
+    // iceoryx-style zero-copy loan / publish API.
+    // Default implementation falls back to a local allocation + Transmit().
+    virtual LoanedMessage<M> Loan(size_t payload_bytes = 0) {
+        if constexpr (std::is_same<M, message::ZeroCopyBuffer>::value) {
+            return LoanedMessage<M>::FromLocal(
+                std::make_shared<M>(payload_bytes));
+        } else {
+            (void)payload_bytes;
+            return LoanedMessage<M>::FromLocal(std::make_shared<M>());
+        }
+    }
+    virtual bool Publish(LoanedMessage<M>&& loan) {
+        if (!loan) {
+            return false;
+        }
+        msg_info_.set_seq_num(NextSeqNum());
+        msg_info_.set_msg_seq_num(seq_num_);
+        msg_info_.set_send_time(Time::Now().ToNanosecond());
+        return Publish(std::move(loan), msg_info_);
+    }
+    virtual bool Publish(LoanedMessage<M>&& loan, const MessageInfo& msg_info) {
+        if (!loan) {
+            return false;
+        }
+        auto local = loan.TakeLocal();
+        if (!local) {
+            return false;
+        }
+        return Transmit(local, msg_info);
+    }
 
     uint64_t NextSeqNum() {
         return ++seq_num_;

@@ -11,6 +11,18 @@ namespace autolink {
 namespace logger {
 
 /**
+ * Eagerly create the /autolink/rosout writer on the main thread during
+ * autolink::Init() so background AsyncLogger flushes never trigger lazy
+ * protobuf descriptor lookups concurrently with dlopen() in mainboard.
+ */
+void InitRosoutBridge();
+
+/**
+ * Release the /autolink/rosout writer and node before Transport::CleanUp().
+ */
+void ShutdownRosoutBridge();
+
+/**
  * Publish an autolink.proto.Log message on /autolink/rosout for live subscribers.
  * Safe to call from the async log thread; drops on re-entrancy / init failure.
  */

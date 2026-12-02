@@ -52,6 +52,10 @@ public:
     }
     virtual void RunFromString(const std::string& str,
                                const MessageInfo& msg_info) = 0;
+    // True while at least one listener is still connected (either by self_id
+    // or by self_id + oppo_id). Declared last so existing vtable slots keep
+    // their positions.
+    virtual bool HasConnections() = 0;
 
 protected:
     bool is_raw_message_ = false;
@@ -77,6 +81,7 @@ public:
 
     void Disconnect(uint64_t self_id) override;
     void Disconnect(uint64_t self_id, uint64_t oppo_id) override;
+    bool HasConnections() override;
 
     void Run(const Message& msg, const MessageInfo& msg_info);
     void RunFromString(const std::string& str,
@@ -169,6 +174,20 @@ void ListenerHandler<MessageT>::Disconnect(uint64_t self_id, uint64_t oppo_id) {
 
     signals_conns_[oppo_id][self_id].Disconnect();
     signals_conns_[oppo_id].erase(self_id);
+}
+
+template <typename MessageT>
+bool ListenerHandler<MessageT>::HasConnections() {
+    ReadLockGuard<AtomicRWLock> lock(rw_lock_);
+    if (!signal_conns_.empty()) {
+        return true;
+    }
+    for (const auto& item : signals_conns_) {
+        if (!item.second.empty()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 template <typename MessageT>

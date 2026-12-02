@@ -74,6 +74,17 @@ public:
 
     bool AcquireMessage(std::shared_ptr<M>& msg);
 
+    LoanedMessage<M> Loan(size_t payload_bytes = 0) override;
+    bool Publish(LoanedMessage<M>&& loan, const MessageInfo& msg_info) override;
+
+    // When enabled (e.g., Service response_transmitter_), if no peer has been
+    // matched yet via topology, fall back to SHM so a brand-new cross-process
+    // client's first request before topology propagation still gets its reply.
+    void SetFallbackShmOnNoPeer(bool enable) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        fallback_shm_on_no_peer_ = enable;
+    }
+
 private:
     void InitMode();
     void ObtainConfig();
@@ -104,6 +115,7 @@ private:
     CommunicationModePtr mode_;
     MappingTable mapping_table_;
     ParticipantPtr participant_;
+    bool fallback_shm_on_no_peer_ = false;
 };
 
 template <typename M>
@@ -159,7 +171,9 @@ void HybridTransmitter<M>::Enable(const RoleAttributes& opposite_attr) {
                << " (RTPS requires -DAUTOLINK_ENABLE_FASTDDS=ON).";
         return;
     }
-    receivers_[mode].insert(id);
+    if (!receivers_[mode].insert(id).second) {
+        return;
+    }
     it->second->Enable(opposite_attr);
     TransmitHistoryMsg(opposite_attr);
 }
@@ -199,27 +213,29 @@ bool HybridTransmitter<M>::Transmit(const MessagePtr& msg,
         auto recv_it = receivers_.find(item.first);
         const bool has_peer =
             recv_it != receivers_.end() && !recv_it->second.empty();
-        // RTPS: DDS discovery; SHM: write segment even before Autoviz joins so
-        // Argus traj/clouds are not all "Write failed" until a subscriber appears.
-        // INTRA still needs an in-process peer.
-        if (!has_peer && item.first != OptionalMode::RTPS &&
-            item.first != OptionalMode::SHM) {
+        // INTRA/SHM: only transmit when Hybrid actually has matched peers on
+        // that transport (avoids creating SHM segments and double-serializing
+        // for same-process-only channels or channels with 0 subscribers).
+        // RTPS: DDS discovery matches endpoints directly.
+        if (!has_peer && item.first != OptionalMode::RTPS) {
             continue;
-        }
-        // SHM path requires Enable() first (creates segment).
-        if (!has_peer && item.first == OptionalMode::SHM) {
-            item.second->Enable();
         }
         sent = true;
         if (!item.second->Transmit(msg, msg_info)) {
             ok = false;
         }
     }
-    if (!sent) {
-        ADEBUG << "HybridTransmitter: no matched peer yet, drop send channel="
-               << this->attr_.channel_name();
-        return false;
+    if (!sent && fallback_shm_on_no_peer_) {
+        auto shm_it = transmitters_.find(OptionalMode::SHM);
+        if (shm_it != transmitters_.end() && shm_it->second != nullptr) {
+            shm_it->second->Enable();
+            if (!shm_it->second->Transmit(msg, msg_info)) {
+                ok = false;
+            }
+        }
     }
+    // Publishing with 0 matched subscribers is normal (history_ still retains
+    // messages for late joiners); do not fail Write().
     return ok;
 }
 
@@ -236,6 +252,92 @@ bool HybridTransmitter<M>::AcquireMessage(std::shared_ptr<M>& msg) {
         }
     }
     return false;
+}
+
+template <typename M>
+LoanedMessage<M> HybridTransmitter<M>::Loan(size_t payload_bytes) {
+    if constexpr (message::IsZeroCopy<M>::value) {
+        std::shared_ptr<ShmTransmitter<M>> shm_tx;
+        bool use_shm = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto shm_it = transmitters_.find(OptionalMode::SHM);
+            if (shm_it != transmitters_.end() && shm_it->second != nullptr) {
+                auto shm_r = receivers_.find(OptionalMode::SHM);
+                const bool has_shm =
+                    shm_r != receivers_.end() && !shm_r->second.empty();
+                auto intra_r = receivers_.find(OptionalMode::INTRA);
+                const bool has_intra =
+                    intra_r != receivers_.end() && !intra_r->second.empty();
+                if (has_shm || !has_intra) {
+                    shm_tx = std::static_pointer_cast<ShmTransmitter<M>>(
+                        shm_it->second);
+                    use_shm = (shm_tx != nullptr);
+                }
+            }
+        }
+        if (use_shm) {
+            auto loan = shm_tx->Loan(payload_bytes);
+            if (loan) {
+                return loan;
+            }
+        }
+    }
+    return Transmitter<M>::Loan(payload_bytes);
+}
+
+template <typename M>
+bool HybridTransmitter<M>::Publish(LoanedMessage<M>&& loan,
+                                   const MessageInfo& msg_info) {
+    if (!loan) {
+        return false;
+    }
+    if (!loan.is_shm_backed()) {
+        auto local = loan.TakeLocal();
+        if (!local) {
+            return false;
+        }
+        return Transmit(local, msg_info);
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto shm_it = transmitters_.find(OptionalMode::SHM);
+    if (shm_it == transmitters_.end() || shm_it->second == nullptr) {
+        loan.Reset();
+        return false;
+    }
+    auto shm_tx = std::static_pointer_cast<ShmTransmitter<M>>(shm_it->second);
+    auto intra_r = receivers_.find(OptionalMode::INTRA);
+    const bool has_intra =
+        intra_r != receivers_.end() && !intra_r->second.empty();
+    auto rtps_it = transmitters_.find(OptionalMode::RTPS);
+    const bool has_rtps =
+        rtps_it != transmitters_.end() && rtps_it->second != nullptr;
+
+    if (!has_intra && !has_rtps) {
+        return shm_tx->Publish(std::move(loan), msg_info);
+    }
+
+    std::shared_ptr<M> local_msg;
+    bool ok = shm_tx->PublishWithLocalRef(std::move(loan), msg_info, &local_msg);
+    if (local_msg) {
+        history_->Add(local_msg, msg_info);
+        if (has_intra) {
+            auto intra_it = transmitters_.find(OptionalMode::INTRA);
+            if (intra_it != transmitters_.end() &&
+                intra_it->second != nullptr) {
+                if (!intra_it->second->Transmit(local_msg, msg_info)) {
+                    ok = false;
+                }
+            }
+        }
+        if (has_rtps) {
+            if (!rtps_it->second->Transmit(local_msg, msg_info)) {
+                ok = false;
+            }
+        }
+    }
+    return ok;
 }
 
 template <typename M>
@@ -383,9 +485,12 @@ void HybridTransmitter<M>::ThreadFunc(
         new_transmitter = std::make_shared<ShmTransmitter<M>>(attr);
     }
 #else
-    (void)mode;
     (void)participant;
-    new_transmitter = std::make_shared<ShmTransmitter<M>>(attr);
+    if (mode == OptionalMode::INTRA) {
+        new_transmitter = std::make_shared<IntraTransmitter<M>>(attr);
+    } else {
+        new_transmitter = std::make_shared<ShmTransmitter<M>>(attr);
+    }
 #endif
     new_transmitter->Enable();
 

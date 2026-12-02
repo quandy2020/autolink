@@ -34,6 +34,11 @@ public:
     virtual void Shutdown() = 0;
     virtual bool Notify(const ReadableInfo& info) = 0;
     virtual bool Listen(int timeout_ms, ReadableInfo* info) = 0;
+    // Optional: hint which channel_id this process subscribes to so notifiers
+    // can perform targeted wakeups instead of waking unrelated processes.
+    virtual void RegisterChannel(uint64_t channel_id) {
+        (void)channel_id;
+    }
 };
 
 }  // namespace transport

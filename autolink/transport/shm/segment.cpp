@@ -116,12 +116,22 @@ bool Segment::AcquireArenaBlockToWrite(std::size_t msg_size,
     return true;
 }
 
-void Segment::ReleaseWrittenBlock(const WritableBlock& writable_block) {
+uint64_t Segment::ReleaseWrittenBlock(const WritableBlock& writable_block,
+                                      bool published) {
     auto index = writable_block.index;
     if (index >= conf_.block_num()) {
-        return;
+        return 0;
     }
-    blocks_[index].ReleaseWriteLock();
+    return blocks_[index].ReleaseWriteLock(published);
+}
+
+uint64_t Segment::CommitWrittenBlockForLocalRead(
+    const WritableBlock& writable_block) {
+    auto index = writable_block.index;
+    if (index >= conf_.block_num()) {
+        return 0;
+    }
+    return blocks_[index].ConvertWriteToReadLock();
 }
 
 void Segment::ReleaseArenaWrittenBlock(const WritableBlock& writable_block) {
@@ -129,7 +139,7 @@ void Segment::ReleaseArenaWrittenBlock(const WritableBlock& writable_block) {
     if (index >= ShmConf::ARENA_BLOCK_NUM) {
         return;
     }
-    arena_blocks_[index].ReleaseWriteLock();
+    arena_blocks_[index].ReleaseWriteLock(true);
 }
 
 bool Segment::AcquireBlockToRead(ReadableBlock* readable_block) {
@@ -155,7 +165,11 @@ bool Segment::AcquireBlockToRead(ReadableBlock* readable_block) {
         return false;
     }
 
-    if (!blocks_[index].TryLockForRead()) {
+    if (index >= block_buf_addrs_.size()) {
+        return false;
+    }
+
+    if (!blocks_[index].TryLockForRead(readable_block->generation)) {
         return false;
     }
     readable_block->block = blocks_ + index;
@@ -324,17 +338,19 @@ bool Segment::Recreate(const uint64_t& msg_size) {
 
 int32_t Segment::GetNextWritableBlockIndex() {
     const auto block_num = conf_.block_num();
-    // Cap retries: all blocks held by slow readers used to spin forever here
-    // (Argus publishing large PointCloud2 + Autoviz reading → 100% CPU, no logs).
-    const uint32_t max_tries = std::max<uint32_t>(block_num * 64u, 256u);
+    // Deterministic bounded CAS sweep (2 passes max): O(1) in steady state,
+    // never stalls publisher threads when slow readers pin chunks.
+    const uint32_t max_tries = std::max<uint32_t>(block_num * 2u, 16u);
     for (uint32_t n = 0; n < max_tries; ++n) {
         uint32_t try_idx = state_->FetchAddSeq(1) % block_num;
         if (blocks_[try_idx].TryLockForWrite()) {
             return static_cast<int32_t>(try_idx);
         }
-        if ((n & 0x3fu) == 0x3fu) {
-            std::this_thread::yield();
-        }
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+        asm volatile("yield" ::: "memory");
+#endif
     }
     AERROR << "no writable shm block after " << max_tries
            << " tries (block_num=" << block_num << ")";
@@ -343,15 +359,17 @@ int32_t Segment::GetNextWritableBlockIndex() {
 
 int32_t Segment::GetNextArenaWritableBlockIndex() {
     const auto block_num = ShmConf::ARENA_BLOCK_NUM;
-    const uint32_t max_tries = std::max<uint32_t>(block_num * 64u, 256u);
+    const uint32_t max_tries = std::max<uint32_t>(block_num * 2u, 16u);
     for (uint32_t n = 0; n < max_tries; ++n) {
         uint32_t try_idx = state_->FetchAddArenaSeq(1) % block_num;
         if (arena_blocks_[try_idx].TryLockForWrite()) {
             return static_cast<int32_t>(try_idx);
         }
-        if ((n & 0x3fu) == 0x3fu) {
-            std::this_thread::yield();
-        }
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+        asm volatile("yield" ::: "memory");
+#endif
     }
     AERROR << "no writable arena shm block after " << max_tries << " tries";
     return -1;

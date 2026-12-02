@@ -17,7 +17,10 @@
 #pragma once
 
 #include <array>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 namespace autolink {
@@ -49,8 +52,17 @@ enum class GoalResponse : int8_t {
     ACCEPT_AND_DEFER = 3
 };
 
-// Cancel response enumeration
+// Cancel response enumeration (server cancel callback return value)
 enum class CancelResponse : int8_t { REJECT = 1, ACCEPT = 2 };
+
+// Cancel goal service error codes — values match ROS 2
+// action_msgs/srv/CancelGoal.
+enum class CancelGoalErrorCode : int8_t {
+    ERROR_NONE = 0,
+    ERROR_REJECTED = 1,
+    ERROR_UNKNOWN_GOAL_ID = 2,
+    ERROR_GOAL_TERMINATED = 3
+};
 
 // Terminal result codes only; values match ROS 2 terminal GoalStatus values.
 enum class ResultCode : int8_t {
@@ -67,6 +79,47 @@ struct GoalInfo {
 };
 
 /**
+ * @brief Configurable options for an action Server (aligned with ROS 2
+ *        rcl_action_server_options_t).
+ */
+struct ServerOptions {
+    /// How long terminal goal results are retained before expiration.
+    /// Matches ROS 2 default (15 minutes). Zero or negative disables TTL.
+    std::chrono::nanoseconds result_timeout = std::chrono::minutes(15);
+
+    /// Upper bound on cached terminal results to prevent unbounded memory
+    /// growth under high goal churn. Zero disables the cap.
+    std::size_t max_stored_results = 1024;
+
+    /// Maximum number of recent terminal goal entries included in /status
+    /// broadcasts alongside all active goals.
+    std::size_t max_status_terminal_entries = 64;
+};
+
+/**
+ * @brief Fast, collision-resistant hash functor for GoalUUID that does not
+ *        depend on std::hash<GoalUUID> (safe even when
+ *        AUTOLINK_SKIP_GOAL_UUID_STD_HASH is defined).
+ */
+struct GoalUUIDHash {
+    size_t operator()(const GoalUUID& uuid) const noexcept {
+        uint64_t lo = 0;
+        uint64_t hi = 0;
+        std::memcpy(&lo, uuid.data(), sizeof(lo));
+        std::memcpy(&hi, uuid.data() + sizeof(lo), sizeof(hi));
+        // SplitMix64 avalanche combination of the two 64-bit halves.
+        uint64_t h = lo ^ (hi * 0x9e3779b97f4a7c15ULL + 0x9e3779b97f4a7c15ULL +
+                           (lo << 6) + (lo >> 2));
+        h ^= h >> 30;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 27;
+        h *= 0x94d049bb133111ebULL;
+        h ^= h >> 31;
+        return static_cast<size_t>(h);
+    }
+};
+
+/**
  * @brief Convert a goal UUID to a human-readable string.
  *
  * @param goal_id The goal UUID to convert.
@@ -80,11 +133,14 @@ std::string ToString(GoalStatus status);
 /** ROS 2–aligned terminal status name for logging (matches ResultCode). */
 std::string ToString(ResultCode code);
 
+/** ROS 2–aligned cancel error code name for logging. */
+std::string ToString(CancelGoalErrorCode code);
+
 /** True if \p status is a terminal goal state in ROS 2 terms. */
 bool IsTerminalGoalStatus(GoalStatus status);
 
 /**
- * @brief Generate a new unique goal UUID.
+ * @brief Generate a new unique goal UUID (thread-safe, RFC-4122 v4).
  *
  * @return GoalUUID A new unique goal UUID.
  */
@@ -113,15 +169,7 @@ namespace std {
 template <>
 struct hash<autolink::action::GoalUUID> {
     size_t operator()(const autolink::action::GoalUUID& uuid) const noexcept {
-        // Using the FNV-1a hash algorithm
-        constexpr size_t FNV_prime = 1099511628211u;
-        size_t result = 14695981039346656037u;
-
-        for (const auto& byte : uuid) {
-            result ^= byte;
-            result *= FNV_prime;
-        }
-        return result;
+        return autolink::action::GoalUUIDHash{}(uuid);
     }
 };
 

@@ -25,6 +25,7 @@ std::mutex g_mutex;
 std::shared_ptr<Node> g_node;
 std::shared_ptr<Writer<proto::Log>> g_writer;
 std::atomic<bool> g_busy{false};
+std::atomic<bool> g_ready{false};
 
 uint32_t LogLevel(int severity_level) {
   // AsyncLogger maps F/E/W/I -> 3/2/1/0
@@ -49,6 +50,8 @@ bool EnsureWriterLocked() {
   if (GetState() != STATE_INITIALIZED) {
     return false;
   }
+  // Force protobuf descriptor initialization before any dlopen() happens.
+  (void)proto::Log::descriptor();
   const std::string process =
       common::GlobalData::Instance() != nullptr
           ? common::GlobalData::Instance()->ProcessGroup()
@@ -67,9 +70,29 @@ bool EnsureWriterLocked() {
 
 }  // namespace
 
+void InitRosoutBridge() {
+  if (g_busy.exchange(true)) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (EnsureWriterLocked()) {
+      g_ready.store(true, std::memory_order_release);
+    }
+  }
+  g_busy.store(false);
+}
+
+void ShutdownRosoutBridge() {
+  g_ready.store(false, std::memory_order_release);
+  std::lock_guard<std::mutex> lock(g_mutex);
+  g_writer.reset();
+  g_node.reset();
+}
+
 void BroadcastLogToRosout(int severity_level, const std::string& module_name,
                           const std::string& message, int64_t timestamp_sec) {
-  if (message.empty()) {
+  if (message.empty() || !g_ready.load(std::memory_order_acquire)) {
     return;
   }
   if (g_busy.exchange(true)) {
@@ -79,11 +102,11 @@ void BroadcastLogToRosout(int severity_level, const std::string& module_name,
   std::shared_ptr<Writer<proto::Log>> writer;
   {
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (!EnsureWriterLocked()) {
-      g_busy.store(false);
-      return;
-    }
     writer = g_writer;
+  }
+  if (writer == nullptr) {
+    g_busy.store(false);
+    return;
   }
 
   auto log = std::make_shared<proto::Log>();

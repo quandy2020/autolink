@@ -24,17 +24,23 @@ namespace autolink {
 namespace transport {
 
 const size_t ReadableInfo::kSize =
-    sizeof(uint64_t) * 2 + sizeof(int32_t) + sizeof(int32_t);
+    sizeof(uint64_t) * 3 + sizeof(int32_t) + sizeof(int32_t);
 
 ReadableInfo::ReadableInfo()
-    : host_id_(0), block_index_(0), arena_block_index_(-1), channel_id_(0) {}
+    : host_id_(0),
+      block_index_(0),
+      arena_block_index_(-1),
+      channel_id_(0),
+      block_gen_(0) {}
 
 ReadableInfo::ReadableInfo(uint64_t host_id, int32_t block_index,
-                           uint64_t channel_id, int32_t arena_block_index)
+                           uint64_t channel_id, int32_t arena_block_index,
+                           uint64_t block_gen)
     : host_id_(host_id),
       block_index_(block_index),
       arena_block_index_(arena_block_index),
-      channel_id_(channel_id) {}
+      channel_id_(channel_id),
+      block_gen_(block_gen) {}
 
 ReadableInfo::~ReadableInfo() {}
 
@@ -44,6 +50,7 @@ ReadableInfo& ReadableInfo::operator=(const ReadableInfo& other) {
         this->block_index_ = other.block_index_;
         this->channel_id_ = other.channel_id_;
         this->arena_block_index_ = other.arena_block_index_;
+        this->block_gen_ = other.block_gen_;
     }
     return *this;
 }
@@ -60,6 +67,8 @@ bool ReadableInfo::SerializeTo(std::string* dst) const {
     dst->append(
         reinterpret_cast<char*>(const_cast<int32_t*>(&arena_block_index_)),
         sizeof(arena_block_index_));
+    dst->append(reinterpret_cast<char*>(const_cast<uint64_t*>(&block_gen_)),
+                sizeof(block_gen_));
     return true;
 }
 
@@ -83,6 +92,8 @@ bool ReadableInfo::DeserializeFrom(const char* src, std::size_t len) {
     ptr += sizeof(channel_id_);
     memcpy(reinterpret_cast<char*>(&arena_block_index_), ptr,
            sizeof(arena_block_index_));
+    ptr += sizeof(arena_block_index_);
+    memcpy(reinterpret_cast<char*>(&block_gen_), ptr, sizeof(block_gen_));
     return true;
 }
 

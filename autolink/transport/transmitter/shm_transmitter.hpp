@@ -58,6 +58,14 @@ public:
 
     bool AcquireMessage(std::shared_ptr<M>& msg);
 
+    // iceoryx-style zero-copy SHM loan / publish for trivially-copyable POD
+    // types and variable-size ZeroCopyBuffer.
+    LoanedMessage<M> Loan(size_t payload_bytes = 0) override;
+    bool Publish(LoanedMessage<M>&& loan, const MessageInfo& msg_info) override;
+    bool PublishWithLocalRef(LoanedMessage<M>&& loan,
+                             const MessageInfo& msg_info,
+                             std::shared_ptr<M>* local_zero_copy_out);
+
 private:
     bool Transmit(const M& msg, const MessageInfo& msg_info);
 
@@ -285,36 +293,161 @@ bool ShmTransmitter<M>::Transmit(const M& msg, const MessageInfo& msg_info) {
             segment_->ReleaseArenaWrittenBlock(arena_wb);
         }
     } else {
-        std::size_t msg_size = message::ByteSize(msg);
+        std::size_t msg_size = 0;
+        if constexpr (message::IsZeroCopyPod<M>::value) {
+            msg_size = sizeof(M);
+        } else {
+            msg_size = message::ByteSize(msg);
+        }
         if (!segment_->AcquireBlockToWrite(msg_size, &wb)) {
             AERROR << "acquire block failed.";
             return false;
         }
 
         ADEBUG << "block index: " << wb.index;
-        if (!message::SerializeToArray(msg, wb.buf,
-                                       static_cast<int>(msg_size))) {
-            AERROR << "serialize to array failed.";
-            segment_->ReleaseWrittenBlock(wb);
-            return false;
+        if constexpr (message::IsZeroCopyPod<M>::value) {
+            std::memcpy(wb.buf, &msg, sizeof(M));
+        } else {
+            if (!message::SerializeToArray(msg, wb.buf,
+                                           static_cast<int>(msg_size))) {
+                AERROR << "serialize to array failed.";
+                segment_->ReleaseWrittenBlock(wb, /*published=*/false);
+                return false;
+            }
         }
         wb.block->set_msg_size(msg_size);
 
         char* msg_info_addr = reinterpret_cast<char*>(wb.buf) + msg_size;
         if (!msg_info.SerializeTo(msg_info_addr, MessageInfo::kSize)) {
             AERROR << "serialize message info failed.";
-            segment_->ReleaseWrittenBlock(wb);
+            segment_->ReleaseWrittenBlock(wb, /*published=*/false);
             return false;
         }
         wb.block->set_msg_info_size(MessageInfo::kSize);
-        segment_->ReleaseWrittenBlock(wb);
+        const uint64_t gen = segment_->ReleaseWrittenBlock(wb, true);
         readable_info.set_block_index(wb.index);
+        readable_info.set_block_gen(gen);
     }
 
     ADEBUG << "Writing sharedmem message: "
            << common::GlobalData::GetChannelById(channel_id_)
            << " to normal block: " << readable_info.block_index()
            << " to arena block: " << readable_info.arena_block_index();
+    return notifier_->Notify(readable_info);
+}
+
+template <typename M>
+LoanedMessage<M> ShmTransmitter<M>::Loan(size_t payload_bytes) {
+    if constexpr (message::IsZeroCopyPod<M>::value) {
+        (void)payload_bytes;
+        if (!this->enabled_) {
+            this->Enable();
+        }
+        if (!this->enabled_ || segment_ == nullptr) {
+            return LoanedMessage<M>();
+        }
+        WritableBlock wb;
+        if (!segment_->AcquireBlockToWrite(sizeof(M), &wb)) {
+            return LoanedMessage<M>();
+        }
+        return LoanedMessage<M>::FromShmPod(segment_, wb);
+    } else if constexpr (message::IsZeroCopyBuffer<M>::value) {
+        if (!this->enabled_) {
+            this->Enable();
+        }
+        if (!this->enabled_ || segment_ == nullptr) {
+            return LoanedMessage<M>();
+        }
+        const size_t total = sizeof(message::ZeroCopyHeader) + payload_bytes;
+        WritableBlock wb;
+        if (!segment_->AcquireBlockToWrite(total, &wb)) {
+            return LoanedMessage<M>();
+        }
+        const size_t ceiling = static_cast<size_t>(segment_->ceiling_msg_size());
+        const size_t cap = (ceiling > sizeof(message::ZeroCopyHeader))
+                               ? (ceiling - sizeof(message::ZeroCopyHeader))
+                               : payload_bytes;
+        return LoanedMessage<M>::FromShmBuffer(segment_, wb, cap, payload_bytes);
+    } else {
+        return Transmitter<M>::Loan(payload_bytes);
+    }
+}
+
+template <typename M>
+bool ShmTransmitter<M>::Publish(LoanedMessage<M>&& loan,
+                                const MessageInfo& msg_info) {
+    return PublishWithLocalRef(std::move(loan), msg_info, nullptr);
+}
+
+template <typename M>
+bool ShmTransmitter<M>::PublishWithLocalRef(
+    LoanedMessage<M>&& loan, const MessageInfo& msg_info,
+    std::shared_ptr<M>* local_zero_copy_out) {
+    if (!loan) {
+        return false;
+    }
+    if (!loan.is_shm_backed()) {
+        auto local = loan.TakeLocal();
+        if (!local) {
+            return false;
+        }
+        if (local_zero_copy_out != nullptr) {
+            *local_zero_copy_out = local;
+        }
+        return Transmit(local, msg_info);
+    }
+    if (!this->enabled_ || segment_ == nullptr || notifier_ == nullptr) {
+        loan.Reset();
+        return false;
+    }
+
+    std::size_t msg_size = 0;
+    if constexpr (message::IsZeroCopyPod<M>::value) {
+        msg_size = sizeof(M);
+    } else if constexpr (message::IsZeroCopyBuffer<M>::value) {
+        msg_size = loan->WireBytes();
+    } else {
+        loan.Reset();
+        return false;
+    }
+
+    WritableBlock wb = loan.ReleaseShmOwnership();
+    wb.block->set_msg_size(msg_size);
+    char* msg_info_addr = reinterpret_cast<char*>(wb.buf) + msg_size;
+    if (!msg_info.SerializeTo(msg_info_addr, MessageInfo::kSize)) {
+        AERROR << "serialize message info failed.";
+        segment_->ReleaseWrittenBlock(wb, /*published=*/false);
+        return false;
+    }
+    wb.block->set_msg_info_size(MessageInfo::kSize);
+
+    uint64_t gen = 0;
+    if (local_zero_copy_out != nullptr) {
+        gen = segment_->CommitWrittenBlockForLocalRead(wb);
+        SegmentPtr seg_ref = segment_;
+        auto rb = std::shared_ptr<ReadableBlock>(
+            new ReadableBlock(wb), [seg_ref](ReadableBlock* p) {
+                seg_ref->ReleaseReadBlock(*p);
+                delete p;
+            });
+        rb->generation = gen;
+        if constexpr (message::IsZeroCopyPod<M>::value) {
+            *local_zero_copy_out =
+                std::shared_ptr<M>(rb, reinterpret_cast<M*>(rb->buf));
+        } else if constexpr (message::IsZeroCopyBuffer<M>::value) {
+            *local_zero_copy_out =
+                message::ZeroCopyBuffer::FromShmBlock(rb, rb->buf, msg_size);
+        }
+    } else {
+        gen = segment_->ReleaseWrittenBlock(wb, /*published=*/true);
+    }
+
+    ReadableInfo readable_info;
+    readable_info.set_host_id(host_id_);
+    readable_info.set_channel_id(channel_id_);
+    readable_info.set_arena_block_index(-1);
+    readable_info.set_block_index(static_cast<int32_t>(wb.index));
+    readable_info.set_block_gen(gen);
     return notifier_->Notify(readable_info);
 }
 

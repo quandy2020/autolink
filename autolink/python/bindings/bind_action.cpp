@@ -60,6 +60,14 @@ void BindAction(pybind11::module_& module) {
         .value("REJECT", action::CancelResponse::REJECT)
         .value("ACCEPT", action::CancelResponse::ACCEPT);
 
+    py::enum_<action::CancelGoalErrorCode>(module, "CancelGoalErrorCode")
+        .value("ERROR_NONE", action::CancelGoalErrorCode::ERROR_NONE)
+        .value("ERROR_REJECTED", action::CancelGoalErrorCode::ERROR_REJECTED)
+        .value("ERROR_UNKNOWN_GOAL_ID",
+               action::CancelGoalErrorCode::ERROR_UNKNOWN_GOAL_ID)
+        .value("ERROR_GOAL_TERMINATED",
+               action::CancelGoalErrorCode::ERROR_GOAL_TERMINATED);
+
     py::enum_<action::ResultCode>(module, "ResultCode")
         .value("UNKNOWN", action::ResultCode::UNKNOWN)
         .value("SUCCEEDED", action::ResultCode::SUCCEEDED)
@@ -122,7 +130,7 @@ void BindAction(pybind11::module_& module) {
                py::object feedback_cb, double timeout_sec) {
                 python_support::ActionClientHandle::FeedbackCallback fb;
                 if (!feedback_cb.is_none()) {
-                    auto holder = std::make_shared<py::function>(
+                    auto holder = MakePyCallbackHolder(
                         feedback_cb.cast<py::function>());
                     fb = [holder](
                              const std::shared_ptr<
@@ -150,7 +158,7 @@ void BindAction(pybind11::module_& module) {
                 python_support::ActionClientHandle::FeedbackCallback fb;
                 python_support::ActionClientHandle::ResultCallback rb;
                 if (!goal_response_cb.is_none()) {
-                    auto holder = std::make_shared<py::function>(
+                    auto holder = MakePyCallbackHolder(
                         goal_response_cb.cast<py::function>());
                     gr = [holder](const std::shared_ptr<
                                       python_support::ClientGoalHandleView>&
@@ -159,7 +167,7 @@ void BindAction(pybind11::module_& module) {
                     };
                 }
                 if (!feedback_cb.is_none()) {
-                    auto holder = std::make_shared<py::function>(
+                    auto holder = MakePyCallbackHolder(
                         feedback_cb.cast<py::function>());
                     fb = [holder](
                              const std::shared_ptr<
@@ -169,7 +177,7 @@ void BindAction(pybind11::module_& module) {
                     };
                 }
                 if (!result_cb.is_none()) {
-                    auto holder = std::make_shared<py::function>(
+                    auto holder = MakePyCallbackHolder(
                         result_cb.cast<py::function>());
                     rb = [holder](const std::string& result_bytes,
                                   int8_t code) {
@@ -194,12 +202,11 @@ void BindAction(pybind11::module_& module) {
         module, "_SimpleActionServer")
         .def(py::init([](const py::object& node, const std::string& action_name,
                          py::function execute_cb, py::object completion_cb) {
-                 auto exec_holder =
-                     std::make_shared<py::function>(std::move(execute_cb));
+                 auto exec_holder = MakePyCallbackHolder(std::move(execute_cb));
                  python_support::SimpleActionServerHandle::CompletionCallback
                      completion;
                  if (!completion_cb.is_none()) {
-                     auto cholder = std::make_shared<py::function>(
+                     auto cholder = MakePyCallbackHolder(
                          completion_cb.cast<py::function>());
                      completion = [cholder]() { CallPyVoid(cholder); };
                  }
@@ -225,28 +232,37 @@ void BindAction(pybind11::module_& module) {
             "publish_feedback",
             [](python_support::SimpleActionServerHandle& self,
                const py::bytes& feedback) {
-                self.PublishFeedback(static_cast<std::string>(feedback));
+                std::string data = static_cast<std::string>(feedback);
+                py::gil_scoped_release release;
+                self.PublishFeedback(data);
             },
             py::arg("feedback"))
         .def(
             "succeeded_current",
             [](python_support::SimpleActionServerHandle& self,
                const py::bytes& result) {
-                self.SucceededCurrent(static_cast<std::string>(result));
+                std::string data = static_cast<std::string>(result);
+                py::gil_scoped_release release;
+                self.SucceededCurrent(data);
             },
             py::arg("result") = py::bytes(""))
         .def(
             "terminate_current",
             [](python_support::SimpleActionServerHandle& self,
                const py::bytes& result) {
-                self.TerminateCurrent(static_cast<std::string>(result));
+                std::string data = static_cast<std::string>(result);
+                py::gil_scoped_release release;
+                self.TerminateCurrent(data);
             },
             py::arg("result") = py::bytes(""))
         .def("has_feedback_subscriber",
              &python_support::SimpleActionServerHandle::HasFeedbackSubscriber)
         .def("activate", &python_support::SimpleActionServerHandle::Activate)
         .def("deactivate",
-             &python_support::SimpleActionServerHandle::Deactivate);
+             [](python_support::SimpleActionServerHandle& self) {
+                 py::gil_scoped_release release;
+                 self.Deactivate();
+             });
 
     py::class_<python_support::ServerGoalHandleView,
                std::shared_ptr<python_support::ServerGoalHandleView>>(
@@ -261,28 +277,36 @@ void BindAction(pybind11::module_& module) {
             "publish_feedback",
             [](python_support::ServerGoalHandleView& self,
                const py::bytes& feedback) {
-                self.PublishFeedback(static_cast<std::string>(feedback));
+                std::string data = static_cast<std::string>(feedback);
+                py::gil_scoped_release release;
+                self.PublishFeedback(data);
             },
             py::arg("feedback"))
         .def(
             "succeed",
             [](python_support::ServerGoalHandleView& self,
                const py::bytes& result) {
-                self.Succeed(static_cast<std::string>(result));
+                std::string data = static_cast<std::string>(result);
+                py::gil_scoped_release release;
+                self.Succeed(data);
             },
             py::arg("result") = py::bytes(""))
         .def(
             "abort",
             [](python_support::ServerGoalHandleView& self,
                const py::bytes& result) {
-                self.Abort(static_cast<std::string>(result));
+                std::string data = static_cast<std::string>(result);
+                py::gil_scoped_release release;
+                self.Abort(data);
             },
             py::arg("result") = py::bytes(""))
         .def(
             "canceled",
             [](python_support::ServerGoalHandleView& self,
                const py::bytes& result) {
-                self.Canceled(static_cast<std::string>(result));
+                std::string data = static_cast<std::string>(result);
+                py::gil_scoped_release release;
+                self.Canceled(data);
             },
             py::arg("result") = py::bytes(""))
         .def("execute", &python_support::ServerGoalHandleView::Execute)
@@ -300,11 +324,11 @@ void BindAction(pybind11::module_& module) {
                          py::function handle_goal, py::function handle_cancel,
                          py::function handle_accepted) {
                  auto goal_holder =
-                     std::make_shared<py::function>(std::move(handle_goal));
+                     MakePyCallbackHolder(std::move(handle_goal));
                  auto cancel_holder =
-                     std::make_shared<py::function>(std::move(handle_cancel));
+                     MakePyCallbackHolder(std::move(handle_cancel));
                  auto accepted_holder =
-                     std::make_shared<py::function>(std::move(handle_accepted));
+                     MakePyCallbackHolder(std::move(handle_accepted));
                  return std::make_shared<python_support::ActionServerHandle>(
                      NativeNode(node), action_name,
                      [goal_holder](const std::string& goal_id_hex,

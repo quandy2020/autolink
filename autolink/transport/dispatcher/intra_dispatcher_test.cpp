@@ -123,5 +123,73 @@ TEST(DispatcherTest, on_message) {
     EXPECT_EQ(0, raw_msgs.size());
 }
 
+// Removing one listener of a channel must not tear down the others that share
+// the same ListenerHandler (e.g. several in-process Clients of one Service, or
+// several Readers of one channel).
+TEST(DispatcherTest, remove_one_listener_keeps_other_listeners) {
+    auto dispatcher = IntraDispatcher::Instance();
+    const std::string channel_name = "shared_listener_channel";
+    const uint64_t channel_id = common::Hash(channel_name);
+    proto::RoleAttributes attr_a;
+    attr_a.set_channel_name(channel_name);
+    attr_a.set_channel_id(channel_id);
+    attr_a.set_id(Identity().HashValue());
+    proto::RoleAttributes attr_b(attr_a);
+    attr_b.set_id(Identity().HashValue());
+    proto::RoleAttributes oppo;
+    oppo.set_channel_name(channel_name);
+    oppo.set_channel_id(channel_id);
+    Identity sender;
+    oppo.set_id(sender.HashValue());
+
+    int a_count = 0;
+    int b_count = 0;
+    int a_oppo_count = 0;
+    int b_oppo_count = 0;
+    dispatcher->AddListener<proto::Chatter>(
+        attr_a, [&](const std::shared_ptr<proto::Chatter>&, const MessageInfo&) {
+            ++a_count;
+        });
+    dispatcher->AddListener<proto::Chatter>(
+        attr_b, [&](const std::shared_ptr<proto::Chatter>&, const MessageInfo&) {
+            ++b_count;
+        });
+    dispatcher->AddListener<proto::Chatter>(
+        attr_a, oppo,
+        [&](const std::shared_ptr<proto::Chatter>&, const MessageInfo&) {
+            ++a_oppo_count;
+        });
+    dispatcher->AddListener<proto::Chatter>(
+        attr_b, oppo,
+        [&](const std::shared_ptr<proto::Chatter>&, const MessageInfo&) {
+            ++b_oppo_count;
+        });
+
+    auto msg = std::make_shared<proto::Chatter>();
+    MessageInfo info;
+    info.set_sender_id(sender);
+    dispatcher->OnMessage<proto::Chatter>(channel_id, msg, info);
+    EXPECT_EQ(1, a_count);
+    EXPECT_EQ(1, b_count);
+    EXPECT_EQ(1, a_oppo_count);
+    EXPECT_EQ(1, b_oppo_count);
+
+    // Listener A leaves: B must keep receiving.
+    dispatcher->RemoveListener<proto::Chatter>(attr_a);
+    dispatcher->RemoveListener<proto::Chatter>(attr_a, oppo);
+    dispatcher->OnMessage<proto::Chatter>(channel_id, msg, info);
+    EXPECT_EQ(1, a_count);
+    EXPECT_EQ(2, b_count);
+    EXPECT_EQ(1, a_oppo_count);
+    EXPECT_EQ(2, b_oppo_count);
+
+    // Last listener leaves: nothing is delivered any more.
+    dispatcher->RemoveListener<proto::Chatter>(attr_b);
+    dispatcher->RemoveListener<proto::Chatter>(attr_b, oppo);
+    dispatcher->OnMessage<proto::Chatter>(channel_id, msg, info);
+    EXPECT_EQ(2, b_count);
+    EXPECT_EQ(2, b_oppo_count);
+}
+
 }  // namespace transport
 }  // namespace autolink

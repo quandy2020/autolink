@@ -20,7 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <unordered_map>
+#include <vector>
 
 #include "autolink/transport/shm/block.hpp"
 #include "autolink/transport/shm/shm_conf.hpp"
@@ -36,6 +36,7 @@ struct WritableBlock {
     uint32_t index = 0;
     Block* block = nullptr;
     uint8_t* buf = nullptr;
+    uint64_t generation = 0;
 };
 using ReadableBlock = WritableBlock;
 
@@ -47,7 +48,14 @@ public:
 
     bool AcquireBlockToWrite(std::size_t msg_size,
                              WritableBlock* writable_block);
-    void ReleaseWrittenBlock(const WritableBlock& writable_block);
+    // Releases write lock. When `published` is true (default), increments the
+    // block generation counter and returns the published generation (0 on err).
+    uint64_t ReleaseWrittenBlock(const WritableBlock& writable_block,
+                                 bool published = true);
+    // Atomically converts the exclusive write lock into a published read lock
+    // (+1 refcount) for zero-copy handoff to in-process subscribers.
+    uint64_t CommitWrittenBlockForLocalRead(
+        const WritableBlock& writable_block);
 
     bool AcquireArenaBlockToWrite(std::size_t msg_size,
                                   WritableBlock* writable_block);
@@ -60,6 +68,9 @@ public:
     void ReleaseArenaReadBlock(const ReadableBlock& readable_block);
 
     bool InitOnly(uint64_t message_size);
+    uint64_t ceiling_msg_size() {
+        return conf_.ceiling_msg_size();
+    }
     void* GetManagedShm();
     bool LockBlockForWriteByIndex(uint64_t block_index);
     bool ReleaseBlockForWriteByIndex(uint64_t block_index);
@@ -88,8 +99,8 @@ protected:
     void* managed_shm_;
     std::mutex block_buf_lock_;
     std::mutex arena_block_buf_lock_;
-    std::unordered_map<uint32_t, uint8_t*> block_buf_addrs_;
-    std::unordered_map<uint32_t, uint8_t*> arena_block_buf_addrs_;
+    std::vector<uint8_t*> block_buf_addrs_;
+    std::vector<uint8_t*> arena_block_buf_addrs_;
 
 private:
     bool Remap();

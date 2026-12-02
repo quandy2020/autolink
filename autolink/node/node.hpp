@@ -138,6 +138,15 @@ public:
             service_callback) -> std::shared_ptr<Service<Request, Response>>;
 
     /**
+     * @brief Create a Service object with deferred (asynchronous) response support
+     */
+    template <typename Request, typename Response>
+    auto CreateDeferredService(
+        const std::string& service_name,
+        const typename Service<Request, Response>::DeferredServiceCallback&
+            deferred_callback) -> std::shared_ptr<Service<Request, Response>>;
+
+    /**
      * @brief Create a Client object to request Service with `service_name`
      *
      * @tparam Request Message Type of the Request
@@ -266,6 +275,15 @@ auto Node::CreateService(
         service_callback) -> std::shared_ptr<Service<Request, Response>> {
     return node_service_impl_->template CreateService<Request, Response>(
         service_name, service_callback);
+}
+
+template <typename Request, typename Response>
+auto Node::CreateDeferredService(
+    const std::string& service_name,
+    const typename Service<Request, Response>::DeferredServiceCallback&
+        deferred_callback) -> std::shared_ptr<Service<Request, Response>> {
+    return node_service_impl_->template CreateDeferredService<Request, Response>(
+        service_name, deferred_callback);
 }
 
 template <typename Request, typename Response>

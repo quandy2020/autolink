@@ -176,14 +176,16 @@ public:
         data_notifier_->AddNotifier(buffer_.channel_id(), notifier_);
     }
 
-    DataVisitor(uint64_t channel_id, uint32_t queue_size)
-        : buffer_(channel_id, new BufferType<M0>(queue_size)) {
+    DataVisitor(uint64_t channel_id, uint32_t queue_size,
+                bool read_fifo = false)
+        : buffer_(channel_id, new BufferType<M0>(queue_size)),
+          read_fifo_(read_fifo) {
         DataDispatcher<M0>::Instance()->AddBuffer(buffer_);
         data_notifier_->AddNotifier(buffer_.channel_id(), notifier_);
     }
 
     bool TryFetch(std::shared_ptr<M0>& m0) {  // NOLINT
-        if (buffer_.Fetch(&next_msg_index_, m0)) {
+        if (buffer_.Take(&next_msg_index_, m0, read_fifo_)) {
             next_msg_index_++;
             return true;
         }
@@ -192,6 +194,7 @@ public:
 
 private:
     ChannelBuffer<M0> buffer_;
+    bool read_fifo_ = false;
 };
 
 }  // namespace data

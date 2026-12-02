@@ -28,7 +28,7 @@ class State
 {
 public:
     explicit State(const uint64_t& ceiling_msg_size);
-    virtual ~State();
+    ~State();
 
     void DecreaseReferenceCounts() {
         uint32_t current_reference_count = reference_count_.load();
@@ -74,11 +74,13 @@ public:
 
 private:
     std::atomic<bool> need_remap_ = {false};
-    std::atomic<uint32_t> seq_ = {0};
-    std::atomic<uint32_t> arena_seq_ = {0};
     std::atomic<uint32_t> reference_count_ = {0};
     std::atomic<uint64_t> ceiling_msg_size_;
+    alignas(64) std::atomic<uint32_t> seq_ = {0};
+    alignas(64) std::atomic<uint32_t> arena_seq_ = {0};
 };
+
+static_assert(sizeof(State) <= 1024, "State must fit within ShmConf::STATE_SIZE");
 
 }  // namespace transport
 }  // namespace autolink

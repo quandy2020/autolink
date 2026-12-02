@@ -46,7 +46,8 @@ struct ReaderConfig {  ///< configurations for a Reader
     ReaderConfig(const ReaderConfig& other)
         : channel_name(other.channel_name),
           qos_profile(other.qos_profile),
-          pending_queue_size(other.pending_queue_size) {}
+          pending_queue_size(other.pending_queue_size),
+          read_fifo(other.read_fifo) {}
 
     std::string channel_name;       //< channel reads
     proto::QosProfile qos_profile;  //< the qos configuration
@@ -55,6 +56,8 @@ struct ReaderConfig {  ///< configurations for a Reader
      * Older messages will dropped if you have no time to handle
      */
     uint32_t pending_queue_size;
+    // Consume queued history in order rather than jumping to the latest item.
+    bool read_fifo = false;
 };
 
 /**
@@ -133,7 +136,8 @@ private:
     template <typename MessageT>
     auto CreateReader(const proto::RoleAttributes& role_attr,
                       const CallbackFunc<MessageT>& reader_func,
-                      uint32_t pending_queue_size = DEFAULT_PENDING_QUEUE_SIZE)
+                      uint32_t pending_queue_size = DEFAULT_PENDING_QUEUE_SIZE,
+                      bool read_fifo = false)
         -> std::shared_ptr<Reader<MessageT>>;
 
     template <typename MessageT>
@@ -196,13 +200,14 @@ auto NodeChannelImpl::CreateReader(const ReaderConfig& config,
     role_attr.set_channel_name(config.channel_name);
     role_attr.mutable_qos_profile()->CopyFrom(config.qos_profile);
     return this->template CreateReader<MessageT>(role_attr, reader_func,
-                                                 config.pending_queue_size);
+                                                 config.pending_queue_size,
+                                                 config.read_fifo);
 }
 
 template <typename MessageT>
 auto NodeChannelImpl::CreateReader(const proto::RoleAttributes& role_attr,
                                    const CallbackFunc<MessageT>& reader_func,
-                                   uint32_t pending_queue_size)
+                                   uint32_t pending_queue_size, bool read_fifo)
     -> std::shared_ptr<Reader<MessageT>> {
     if (role_attr.channel_name().empty()) {
         AERROR << "Can't create a reader with empty channel name!";
@@ -218,7 +223,8 @@ auto NodeChannelImpl::CreateReader(const proto::RoleAttributes& role_attr,
             new_attr, reader_func);
     } else {
         reader_ptr = std::make_shared<Reader<MessageT>>(new_attr, reader_func,
-                                                        pending_queue_size);
+                                                        pending_queue_size,
+                                                        read_fifo);
     }
 
     RETURN_VAL_IF_NULL(reader_ptr, nullptr);

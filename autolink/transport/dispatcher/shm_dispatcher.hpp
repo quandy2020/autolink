@@ -76,7 +76,8 @@ public:
 
 private:
     void AddSegment(const RoleAttributes& self_attr);
-    void ReadMessage(uint64_t channel_id, uint32_t block_index);
+    void ReadMessage(uint64_t channel_id, uint32_t block_index,
+                     uint64_t block_gen = 0);
     void OnMessage(uint64_t channel_id,
                    const std::shared_ptr<ReadableBlock>& rb,
                    const MessageInfo& msg_info);
@@ -213,18 +214,34 @@ void ShmDispatcher::AddListener(const RoleAttributes& self_attr,
         auto listener_adapter = [listener](
                                     const std::shared_ptr<ReadableBlock>& rb,
                                     const MessageInfo& msg_info) {
-            auto msg = std::make_shared<MessageT>();
-            // TODO(ALL): read config from msg_info
             const uint64_t raw_size = rb->block->msg_size();
-            if (raw_size >
-                static_cast<uint64_t>(std::numeric_limits<int>::max())) {
-                AWARN << "shm msg_size too large: " << raw_size;
-                return;
+            if constexpr (message::IsZeroCopyPod<MessageT>::value) {
+                if (raw_size < sizeof(MessageT)) {
+                    AWARN << "shm pod msg_size too small: " << raw_size;
+                    return;
+                }
+                // Zero-copy aliasing shared_ptr: holds SHM ReadableBlock read
+                // lock alive until the last consumer drops this shared_ptr.
+                auto msg = std::shared_ptr<MessageT>(
+                    rb, reinterpret_cast<MessageT*>(rb->buf));
+                listener(msg, msg_info);
+            } else if constexpr (message::IsZeroCopyBuffer<MessageT>::value) {
+                auto msg = message::ZeroCopyBuffer::FromShmBlock(rb, rb->buf,
+                                                                 raw_size);
+                RETURN_IF(!msg);
+                listener(msg, msg_info);
+            } else {
+                auto msg = std::make_shared<MessageT>();
+                if (raw_size >
+                    static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+                    AWARN << "shm msg_size too large: " << raw_size;
+                    return;
+                }
+                RETURN_IF(!message::ParseFromArray(rb->buf,
+                                                   static_cast<int>(raw_size),
+                                                   msg.get()));
+                listener(msg, msg_info);
             }
-            RETURN_IF(!message::ParseFromArray(rb->buf,
-                                               static_cast<int>(raw_size),
-                                               msg.get()));
-            listener(msg, msg_info);
         };
 
         Dispatcher::AddListener<ReadableBlock>(self_attr, listener_adapter);
@@ -290,17 +307,32 @@ void ShmDispatcher::AddListener(const RoleAttributes& self_attr,
         auto listener_adapter = [listener](
                                     const std::shared_ptr<ReadableBlock>& rb,
                                     const MessageInfo& msg_info) {
-            auto msg = std::make_shared<MessageT>();
             const uint64_t raw_size = rb->block->msg_size();
-            if (raw_size >
-                static_cast<uint64_t>(std::numeric_limits<int>::max())) {
-                AWARN << "shm msg_size too large: " << raw_size;
-                return;
+            if constexpr (message::IsZeroCopyPod<MessageT>::value) {
+                if (raw_size < sizeof(MessageT)) {
+                    AWARN << "shm pod msg_size too small: " << raw_size;
+                    return;
+                }
+                auto msg = std::shared_ptr<MessageT>(
+                    rb, reinterpret_cast<MessageT*>(rb->buf));
+                listener(msg, msg_info);
+            } else if constexpr (message::IsZeroCopyBuffer<MessageT>::value) {
+                auto msg = message::ZeroCopyBuffer::FromShmBlock(rb, rb->buf,
+                                                                 raw_size);
+                RETURN_IF(!msg);
+                listener(msg, msg_info);
+            } else {
+                auto msg = std::make_shared<MessageT>();
+                if (raw_size >
+                    static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+                    AWARN << "shm msg_size too large: " << raw_size;
+                    return;
+                }
+                RETURN_IF(!message::ParseFromArray(rb->buf,
+                                                   static_cast<int>(raw_size),
+                                                   msg.get()));
+                listener(msg, msg_info);
             }
-            RETURN_IF(!message::ParseFromArray(rb->buf,
-                                               static_cast<int>(raw_size),
-                                               msg.get()));
-            listener(msg, msg_info);
         };
 
         Dispatcher::AddListener<ReadableBlock>(self_attr, opposite_attr,

@@ -27,6 +27,24 @@ namespace autolink::python {
 
 namespace py = pybind11;
 
+// Hold a py::function in a shared_ptr whose deleter safely acquires the GIL
+// when the final reference drops on a C++ worker/transport thread.
+inline std::shared_ptr<py::function> MakePyCallbackHolder(py::function fn) {
+    return std::shared_ptr<py::function>(
+        new py::function(std::move(fn)), [](py::function* ptr) {
+            if (!ptr) {
+                return;
+            }
+            if (Py_IsInitialized()) {
+                py::gil_scoped_acquire gil;
+                delete ptr;
+            } else {
+                ptr->release();
+                delete ptr;
+            }
+        });
+}
+
 inline void CallPyVoid(const std::shared_ptr<py::function>& callback) {
     py::gil_scoped_acquire gil;
     try {

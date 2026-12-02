@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -89,31 +90,58 @@ public:
         return ret.second;
     }
 
+    // Returns true when no ListenerHandler remains for (channel, type), i.e.
+    // the dispatcher-level forwarding wrapper must be disconnected as well.
     template <typename MessageT>
-    void RemoveListener(uint64_t self_id, uint64_t channel_id,
+    bool RemoveListener(uint64_t self_id, uint64_t channel_id,
                         const std::string& message_type) {
         WriteLockGuard<base::AtomicRWLock> lg(rw_lock_);
-        auto handler = RemoveHandler(channel_id, message_type, &handlers_);
-        if (handler) {
-            handler->Disconnect(self_id);
+        // Only drop the shared ListenerHandler once its last listener is gone;
+        // other readers of the same channel/type in this process (e.g. several
+        // Clients of one Service) must keep receiving messages.
+        auto chan_it = handlers_.find(channel_id);
+        if (chan_it == handlers_.end()) {
+            return true;
         }
+        auto type_it = chan_it->second.find(message_type);
+        if (type_it == chan_it->second.end()) {
+            return true;
+        }
+        auto handler = type_it->second;
+        handler->Disconnect(self_id);
+        if (handler->HasConnections()) {
+            return false;
+        }
+        RemoveHandler(channel_id, message_type, &handlers_);
+        return true;
     }
 
     template <typename MessageT>
-    void RemoveListener(uint64_t self_id, uint64_t oppo_id, uint64_t channel_id,
+    bool RemoveListener(uint64_t self_id, uint64_t oppo_id, uint64_t channel_id,
                         const std::string& message_type) {
         WriteLockGuard<base::AtomicRWLock> lg(oppo_rw_lock_);
         if (oppo_handlers_.find(oppo_id) == oppo_handlers_.end()) {
-            return;
+            return true;
         }
         BaseHandlersType& handlers = oppo_handlers_[oppo_id];
-        auto handler = RemoveHandler(channel_id, message_type, &handlers);
+        bool no_handler_left = true;
+        auto chan_it = handlers.find(channel_id);
+        if (chan_it != handlers.end()) {
+            auto type_it = chan_it->second.find(message_type);
+            if (type_it != chan_it->second.end()) {
+                auto handler = type_it->second;
+                handler->Disconnect(self_id, oppo_id);
+                if (handler->HasConnections()) {
+                    no_handler_left = false;
+                } else {
+                    RemoveHandler(channel_id, message_type, &handlers);
+                }
+            }
+        }
         if (oppo_handlers_[oppo_id].empty()) {
             oppo_handlers_.erase(oppo_id);
         }
-        if (handler) {
-            handler->Disconnect(self_id, oppo_id);
-        }
+        return no_handler_left;
     }
 
     template <typename MessageT>
@@ -286,6 +314,14 @@ private:
     template <typename MessageT>
     std::shared_ptr<ListenerHandler<MessageT>> GetHandler(uint64_t channel_id);
 
+    // Stable id of the dispatcher-level forwarder of one (channel, type)
+    // ChannelChain handler; independent of any individual listener.
+    static uint64_t ForwarderId(uint64_t channel_id,
+                                const std::string& message_type) {
+        return std::hash<std::string>()(message_type) ^
+               (channel_id * 0x9e3779b97f4a7c15ULL + 0x632be59bd9b4e019ULL);
+    }
+
     ChannelChainPtr chain_;
 };
 
@@ -365,14 +401,16 @@ void IntraDispatcher::AddListener(const RoleAttributes& self_attr,
 
     auto handler = GetHandler<MessageT>(self_attr.channel_id());
     if (handler && created) {
-        auto listener_wrapper = [this, self_id, channel_id, message_type,
-                                 self_attr](
+        // The forwarding wrapper belongs to the shared chain handler, not to
+        // the first listener, so it must outlive that listener.
+        const uint64_t wrapper_id = ForwarderId(channel_id, message_type);
+        auto listener_wrapper = [this, wrapper_id, channel_id, message_type](
                                     const std::shared_ptr<MessageT>& message,
                                     const MessageInfo& message_info) {
-            this->chain_->Run<MessageT>(self_id, channel_id, message_type,
+            this->chain_->Run<MessageT>(wrapper_id, channel_id, message_type,
                                         message, message_info);
         };
-        handler->Connect(self_id, listener_wrapper);
+        handler->Connect(wrapper_id, listener_wrapper);
     }
 }
 
@@ -394,14 +432,15 @@ void IntraDispatcher::AddListener(const RoleAttributes& self_attr,
 
     auto handler = GetHandler<MessageT>(self_attr.channel_id());
     if (handler && created) {
-        auto listener_wrapper = [this, self_id, oppo_id, channel_id,
+        const uint64_t wrapper_id = ForwarderId(channel_id, message_type);
+        auto listener_wrapper = [this, wrapper_id, oppo_id, channel_id,
                                  message_type](
                                     const std::shared_ptr<MessageT>& message,
                                     const MessageInfo& message_info) {
-            this->chain_->Run<MessageT>(self_id, oppo_id, channel_id,
+            this->chain_->Run<MessageT>(wrapper_id, oppo_id, channel_id,
                                         message_type, message, message_info);
         };
-        handler->Connect(self_id, oppo_id, listener_wrapper);
+        handler->Connect(wrapper_id, oppo_id, listener_wrapper);
     }
 }
 
@@ -411,8 +450,16 @@ void IntraDispatcher::RemoveListener(const RoleAttributes& self_attr) {
         return;
     }
     Dispatcher::RemoveListener<MessageT>(self_attr);
-    chain_->RemoveListener<MessageT>(self_attr.id(), self_attr.channel_id(),
-                                     message::GetMessageName<MessageT>());
+    const std::string message_type = message::GetMessageName<MessageT>();
+    if (chain_->RemoveListener<MessageT>(self_attr.id(), self_attr.channel_id(),
+                                         message_type)) {
+        // Last listener of this channel/type is gone: drop the forwarder.
+        ListenerHandlerBasePtr* handler_base = nullptr;
+        if (msg_listeners_.Get(self_attr.channel_id(), &handler_base)) {
+            (*handler_base)
+                ->Disconnect(ForwarderId(self_attr.channel_id(), message_type));
+        }
+    }
 }
 
 template <typename MessageT>
@@ -422,9 +469,18 @@ void IntraDispatcher::RemoveListener(const RoleAttributes& self_attr,
         return;
     }
     Dispatcher::RemoveListener<MessageT>(self_attr, opposite_attr);
-    chain_->RemoveListener<MessageT>(self_attr.id(), opposite_attr.id(),
-                                     self_attr.channel_id(),
-                                     message::GetMessageName<MessageT>());
+    const std::string message_type = message::GetMessageName<MessageT>();
+    if (chain_->RemoveListener<MessageT>(self_attr.id(), opposite_attr.id(),
+                                         self_attr.channel_id(),
+                                         message_type)) {
+        ListenerHandlerBasePtr* handler_base = nullptr;
+        if (msg_listeners_.Get(self_attr.channel_id(), &handler_base)) {
+            (*handler_base)
+                ->Disconnect(
+                    ForwarderId(self_attr.channel_id(), message_type),
+                    opposite_attr.id());
+        }
+    }
 }
 
 }  // namespace transport

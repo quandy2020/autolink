@@ -64,6 +64,13 @@ private:
         typename std::shared_ptr<Service<Request, Response>>;
 
     template <typename Request, typename Response>
+    auto CreateDeferredService(
+        const std::string& service_name,
+        const typename Service<Request, Response>::DeferredServiceCallback&
+            deferred_callback) ->
+        typename std::shared_ptr<Service<Request, Response>>;
+
+    template <typename Request, typename Response>
     auto CreateClient(const std::string& service_name) ->
         typename std::shared_ptr<Client<Request, Response>>;
 
@@ -78,6 +85,19 @@ auto NodeServiceImpl::CreateService(
     typename std::shared_ptr<Service<Request, Response>> {
     auto service_ptr = std::make_shared<Service<Request, Response>>(
         node_name_, service_name, service_callback);
+    RETURN_VAL_IF(!service_ptr->Init(), nullptr);
+
+    return service_ptr;
+}
+
+template <typename Request, typename Response>
+auto NodeServiceImpl::CreateDeferredService(
+    const std::string& service_name,
+    const typename Service<Request, Response>::DeferredServiceCallback&
+        deferred_callback) ->
+    typename std::shared_ptr<Service<Request, Response>> {
+    auto service_ptr = std::make_shared<Service<Request, Response>>(
+        node_name_, service_name, deferred_callback);
     RETURN_VAL_IF(!service_ptr->Init(), nullptr);
 
     return service_ptr;

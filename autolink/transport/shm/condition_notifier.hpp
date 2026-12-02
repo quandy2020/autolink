@@ -28,13 +28,35 @@ namespace autolink {
 namespace transport {
 
 const uint32_t kBufLength = 4096;
+static_assert((kBufLength & (kBufLength - 1)) == 0,
+              "kBufLength must be a power of two");
 
 class ConditionNotifier : public NotifierBase
 {
+    static constexpr uint32_t kMaxListeners = 64;
+    static constexpr uint64_t kWildcardMask = ~0ULL;
+
+    struct alignas(64) ListenerSlot {
+        std::atomic<int32_t> pid{0};
+        std::atomic<uint32_t> sleeping{0};
+        std::atomic<uint32_t> futex_word{0};
+        std::atomic<uint64_t> channel_mask{0};
+    };
+
     struct Indicator {
-        std::atomic<uint64_t> next_seq = {0};
+        alignas(64) std::atomic<uint64_t> next_seq{0};
+        alignas(64) std::atomic<uint32_t> fallback_futex_seq{0};
+        std::atomic<uint32_t> fallback_waiters{0};
+        std::atomic<uint32_t> active_slot_hi{0};
+        ListenerSlot listeners[kMaxListeners];
         ReadableInfo infos[kBufLength];
-        uint64_t seqs[kBufLength] = {0};
+        std::atomic<uint64_t> seqs[kBufLength];
+
+        Indicator() {
+            for (uint32_t i = 0; i < kBufLength; ++i) {
+                seqs[i].store(0, std::memory_order_relaxed);
+            }
+        }
     };
 
 public:
@@ -43,6 +65,7 @@ public:
     void Shutdown() override;
     bool Notify(const ReadableInfo& info) override;
     bool Listen(int timeout_ms, ReadableInfo* info) override;
+    void RegisterChannel(uint64_t channel_id) override;
 
     static const char* Type() {
         return "condition";
@@ -54,12 +77,17 @@ private:
     bool OpenOnly();
     bool Remove();
     void Reset();
+    void ClaimListenerSlot();
+    void ReleaseListenerSlot();
 
     key_t key_ = 0;
     void* managed_shm_ = nullptr;
     size_t shm_size_ = 0;
     Indicator* indicator_ = nullptr;
     uint64_t next_seq_ = 0;
+    int32_t slot_index_ = -1;
+    bool has_registered_channel_ = false;
+    uint32_t hot_spin_budget_ = 256;
     std::atomic<bool> is_shutdown_ = {false};
 
     DECLARE_SINGLETON(ConditionNotifier)

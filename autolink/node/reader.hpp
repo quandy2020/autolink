@@ -85,7 +85,8 @@ public:
      */
     explicit Reader(const proto::RoleAttributes& role_attr,
                     const CallbackFunc<MessageT>& reader_func = nullptr,
-                    uint32_t pending_queue_size = DEFAULT_PENDING_QUEUE_SIZE);
+                    uint32_t pending_queue_size = DEFAULT_PENDING_QUEUE_SIZE,
+                    bool read_fifo = false);
     virtual ~Reader();
 
     /**
@@ -228,17 +229,26 @@ private:
 
     ChangeConnection change_conn_;
     service_discovery::ChannelManagerPtr channel_manager_ = nullptr;
+    bool read_fifo_ = false;
 };
 
 template <typename MessageT>
 Reader<MessageT>::Reader(const proto::RoleAttributes& role_attr,
                          const CallbackFunc<MessageT>& reader_func,
-                         uint32_t pending_queue_size)
+                         uint32_t pending_queue_size, bool read_fifo)
     : ReaderBase(role_attr),
       pending_queue_size_(pending_queue_size),
-      reader_func_(reader_func) {
-    blocker_.reset(new blocker::Blocker<MessageT>(blocker::BlockerAttr(
-        role_attr.qos_profile().depth(), role_attr.channel_name())));
+      reader_func_(reader_func), read_fifo_(read_fifo) {
+    // Callback-driven readers consume messages via reader_func_; capping the
+    // Blocker mirror at 1 keeps HasReceived()/Observe()/GetLatestObserved()
+    // working without pinning up to `depth` (e.g. 1000) consumed large buffers
+    // or zero-copy SHM chunks alive in memory.
+    const size_t blocker_cap =
+        (reader_func_ != nullptr)
+            ? std::min<size_t>(role_attr.qos_profile().depth(), 1)
+            : role_attr.qos_profile().depth();
+    blocker_.reset(new blocker::Blocker<MessageT>(
+        blocker::BlockerAttr(blocker_cap, role_attr.channel_name())));
 }
 
 template <typename MessageT>
@@ -277,7 +287,7 @@ bool Reader<MessageT>::Init() {
     auto sched = scheduler::Instance();
     croutine_name_ = role_attr_.node_name() + "_" + role_attr_.channel_name();
     auto dv = std::make_shared<data::DataVisitor<MessageT>>(
-        role_attr_.channel_id(), pending_queue_size_);
+        role_attr_.channel_id(), pending_queue_size_, read_fifo_);
     // Using factory to wrap templates.
     croutine::RoutineFactory factory =
         croutine::CreateRoutineFactory<MessageT>(std::move(func), dv);

@@ -19,8 +19,8 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
+#include <deque>
 #include <functional>
-#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -34,6 +34,7 @@
 #include "autolink/scheduler/scheduler.hpp"
 #include "autolink/service/service_base.hpp"
 #include "autolink/service_discovery/topology_manager.hpp"
+#include "autolink/transport/transmitter/hybrid_transmitter.hpp"
 
 namespace autolink {
 
@@ -51,6 +52,8 @@ class Service : public ServiceBase
 public:
     using ServiceCallback = std::function<void(const std::shared_ptr<Request>&,
                                                std::shared_ptr<Response>&)>;
+    using DeferredServiceCallback = std::function<void(
+        const std::shared_ptr<Request>&, const transport::MessageInfo&)>;
     using ChangeConnection =
         typename service_discovery::Manager::ChangeConnection;
 
@@ -80,7 +83,19 @@ public:
             ServiceCallback&& service_callback)
         : ServiceBase(service_name),
           node_name_(node_name),
-          service_callback_(service_callback),
+          service_callback_(std::move(service_callback)),
+          request_channel_(service_name + SRV_CHANNEL_REQ_SUFFIX),
+          response_channel_(service_name + SRV_CHANNEL_RES_SUFFIX) {}
+
+    /**
+     * @brief Construct a Service whose handler sends responses asynchronously
+     *        via SendDeferredResponse() (ROS 2 deferred service pattern).
+     */
+    Service(const std::string& node_name, const std::string& service_name,
+            DeferredServiceCallback deferred_callback)
+        : ServiceBase(service_name),
+          node_name_(node_name),
+          deferred_service_callback_(std::move(deferred_callback)),
           request_channel_(service_name + SRV_CHANNEL_REQ_SUFFIX),
           response_channel_(service_name + SRV_CHANNEL_RES_SUFFIX) {}
 
@@ -102,6 +117,15 @@ public:
      * @brief Destroy the Service
      */
     void destroy();
+
+    /**
+     * @brief Send a deferred response for a previously received request header.
+     *
+     * Thread-safe; may be invoked from any thread while the Service is alive.
+     * Returns false if the service has been destroyed or transmission failed.
+     */
+    bool SendDeferredResponse(const transport::MessageInfo& request_header,
+                              const std::shared_ptr<Response>& response);
 
 private:
     /** @brief A callback generation remains alive after copied transport listeners retire. */
@@ -139,6 +163,7 @@ private:
 
     std::string node_name_;
     ServiceCallback service_callback_;
+    DeferredServiceCallback deferred_service_callback_;
 
     std::function<void(const std::shared_ptr<Request>&,
                        const transport::MessageInfo&)>
@@ -148,6 +173,7 @@ private:
     std::string request_channel_;
     std::string response_channel_;
     std::mutex service_handle_request_mutex_;
+    std::mutex response_send_mutex_;
 
     proto::RoleAttributes response_writer_attr_;
     proto::RoleAttributes request_reader_attr_;
@@ -163,7 +189,7 @@ private:
     std::thread thread_;
     std::mutex queue_mutex_;
     std::condition_variable condition_;
-    std::list<std::function<void()>> tasks_;
+    std::deque<std::function<void()>> tasks_;
 };
 
 template <typename Request, typename Response>
@@ -191,8 +217,11 @@ void Service<Request, Response>::destroy() {
         service_manager_.reset();
     }
     request_receiver_.reset();
-    response_transmitter_.reset();
-    channel_manager_ = nullptr;
+    {
+        std::lock_guard<std::mutex> send_lk(response_send_mutex_);
+        response_transmitter_.reset();
+        channel_manager_ = nullptr;
+    }
 }
 
 template <typename Request, typename Response>
@@ -212,7 +241,7 @@ void Service<Request, Response>::Process() {
             break;
         }
         if (!tasks_.empty()) {
-            auto task = tasks_.front();
+            auto task = std::move(tasks_.front());
             tasks_.pop_front();
             ul.unlock();
             task();
@@ -243,6 +272,10 @@ bool Service<Request, Response>::Init() {
     if (response_transmitter_ == nullptr) {
         AERROR << " Create response pub failed.";
         return false;
+    }
+    if (auto hybrid = std::dynamic_pointer_cast<
+            transport::HybridTransmitter<Response>>(response_transmitter_)) {
+        hybrid->SetFallbackShmOnNoPeer(true);
     }
     response_writer_attr_.CopyFrom(role);
     response_writer_attr_.set_id(response_transmitter_->id().HashValue());
@@ -328,11 +361,11 @@ void Service<Request, Response>::JoinTheTopology() {
     channel_manager_->Join(response_writer_attr_, proto::RoleType::ROLE_WRITER,
                            message::HasSerializer<Response>::value);
 
-    std::vector<proto::RoleAttributes> writers;
-    channel_manager_->GetWritersOfChannel(request_channel_, &writers);
-    for (auto& writer : writers) {
-        request_receiver_->Enable(writer);
-    }
+    // Wildcard-enable request_receiver_ once so newly created cross-process
+    // clients can send requests immediately without waiting for per-client
+    // topology JOIN propagation (and without registering N listeners for N
+    // clients).
+    request_receiver_->Enable();
     channel_manager_->Join(request_reader_attr_, proto::RoleType::ROLE_READER,
                            message::HasSerializer<Request>::value);
 }
@@ -363,15 +396,6 @@ void Service<Request, Response>::OnChannelChange(
         }
         return;
     }
-
-    if (peer.channel_name() == request_channel_ &&
-        change_msg.role_type() == proto::RoleType::ROLE_WRITER) {
-        if (operate_type == proto::OperateType::OPT_JOIN) {
-            request_receiver_->Enable(peer);
-        } else {
-            request_receiver_->Disable(peer);
-        }
-    }
 }
 
 template <typename Request, typename Response>
@@ -382,6 +406,10 @@ void Service<Request, Response>::HandleRequest(
         return;
     }
     ADEBUG << "handling request:" << request_channel_;
+    if (deferred_service_callback_) {
+        deferred_service_callback_(request, message_info);
+        return;
+    }
     std::lock_guard<std::mutex> lk(service_handle_request_mutex_);
     auto response = std::make_shared<Response>();
     service_callback_(request, response);
@@ -391,20 +419,35 @@ void Service<Request, Response>::HandleRequest(
 }
 
 template <typename Request, typename Response>
+bool Service<Request, Response>::SendDeferredResponse(
+    const transport::MessageInfo& request_header,
+    const std::shared_ptr<Response>& response) {
+    if (!response) {
+        return false;
+    }
+    std::lock_guard<std::mutex> send_lk(response_send_mutex_);
+    if (!inited_.load(std::memory_order_acquire) ||
+        response_transmitter_ == nullptr) {
+        return false;
+    }
+    transport::MessageInfo msg_info(request_header);
+    msg_info.set_sender_id(response_transmitter_->id());
+    if (!response_transmitter_->Transmit(response, msg_info)) {
+        AWARN << "SendDeferredResponse failed (no peer or transport error) "
+                 "channel="
+              << response_channel_;
+        return false;
+    }
+    return true;
+}
+
+template <typename Request, typename Response>
 void Service<Request, Response>::SendResponse(
     const transport::MessageInfo& message_info,
     const std::shared_ptr<Response>& response) {
-    if (!IsInit()) {
+    std::lock_guard<std::mutex> send_lk(response_send_mutex_);
+    if (!IsInit() || response_transmitter_ == nullptr) {
         return;
-    }
-    // Late-joining response readers may arrive after the request; refresh peers
-    // before transmit so DIFF_HOST RTPS is not dropped as "no peer".
-    if (channel_manager_) {
-        std::vector<proto::RoleAttributes> readers;
-        channel_manager_->GetReadersOfChannel(response_channel_, &readers);
-        for (auto& reader : readers) {
-            response_transmitter_->Enable(reader);
-        }
     }
     if (!response_transmitter_->Transmit(response, message_info)) {
         AWARN << "SendResponse failed (no peer or transport error) channel="

@@ -59,20 +59,35 @@ void ShmDispatcher::AddSegment(const RoleAttributes& self_attr) {
     segments_[channel_id] = segment;
     previous_indexes_[channel_id] = UINT32_MAX;
     arena_previous_indexes_[channel_id] = UINT32_MAX;
+    if (notifier_ != nullptr) {
+        notifier_->RegisterChannel(channel_id);
+    }
 }
 
-void ShmDispatcher::ReadMessage(uint64_t channel_id, uint32_t block_index) {
+void ShmDispatcher::ReadMessage(uint64_t channel_id, uint32_t block_index,
+                                uint64_t block_gen) {
     ADEBUG << "Reading sharedmem message: "
            << GlobalData::GetChannelById(channel_id)
            << " from block: " << block_index;
-    auto rb = std::make_shared<ReadableBlock>();
-    rb->index = block_index;
-    if (!segments_[channel_id]->AcquireBlockToRead(rb.get())) {
-        AWARN << "fail to acquire block, channel: "
-              << GlobalData::GetChannelById(channel_id)
-              << " index: " << block_index;
+    SegmentPtr seg = segments_[channel_id];
+    auto* raw_rb = new ReadableBlock();
+    raw_rb->index = block_index;
+    raw_rb->generation = block_gen;
+    if (!seg->AcquireBlockToRead(raw_rb)) {
+        delete raw_rb;
+        ADEBUG << "fail to acquire block, channel: "
+               << GlobalData::GetChannelById(channel_id)
+               << " index: " << block_index;
         return;
     }
+
+    // Refcounted ReadableBlock deleter: releases the SHM chunk read-lock only
+    // when the last holder drops it (immediately after ParseFromArray for
+    // serialized messages, or after user consumption for zero-copy Loan/Take).
+    std::shared_ptr<ReadableBlock> rb(raw_rb, [seg](ReadableBlock* p) {
+        seg->ReleaseReadBlock(*p);
+        delete p;
+    });
 
     MessageInfo msg_info;
     const char* msg_info_addr =
@@ -84,7 +99,6 @@ void ShmDispatcher::ReadMessage(uint64_t channel_id, uint32_t block_index) {
         AERROR << "error msg info of channel:"
                << GlobalData::GetChannelById(channel_id);
     }
-    segments_[channel_id]->ReleaseReadBlock(*rb);
 }
 
 void ShmDispatcher::ReadArenaMessage(uint64_t channel_id,
@@ -92,9 +106,10 @@ void ShmDispatcher::ReadArenaMessage(uint64_t channel_id,
     ADEBUG << "Reading sharedmem arena message: "
            << GlobalData::GetChannelById(channel_id)
            << " from block: " << arena_block_index;
+    auto& seg = segments_[channel_id];
     auto rb = std::make_shared<ReadableBlock>();
     rb->index = arena_block_index;
-    if (!segments_[channel_id]->AcquireArenaBlockToRead(rb.get())) {
+    if (!seg->AcquireArenaBlockToRead(rb.get())) {
         AWARN << "fail to acquire block, channel: "
               << GlobalData::GetChannelById(channel_id)
               << " index: " << arena_block_index;
@@ -110,7 +125,7 @@ void ShmDispatcher::ReadArenaMessage(uint64_t channel_id,
         AERROR << "error msg info of channel:"
                << GlobalData::GetChannelById(channel_id);
     }
-    segments_[channel_id]->ReleaseArenaReadBlock(*rb);
+    seg->ReleaseArenaReadBlock(*rb);
 }
 
 void ShmDispatcher::OnMessage(uint64_t channel_id,
@@ -196,7 +211,7 @@ void ShmDispatcher::ThreadFunc() {
                     }
                 }
                 previous_index = block_index;
-                ReadMessage(channel_id, block_index);
+                ReadMessage(channel_id, block_index, readable_info.block_gen());
             }
 
             if (arena_block_index != -1) {

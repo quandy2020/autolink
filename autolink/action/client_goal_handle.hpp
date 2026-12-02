@@ -24,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
 
 #include "autolink/action/exceptions.hpp"
 #include "autolink/action/types.hpp"
@@ -74,8 +75,6 @@ public:
 
     /**
      * @brief Get the unique ID for the goal.
-     *
-     * @return const GoalUUID& The goal UUID.
      */
     const GoalUUID& GetGoalId() const {
         return goal_info_.goal_id;
@@ -83,8 +82,6 @@ public:
 
     /**
      * @brief Get the time when the goal was accepted.
-     *
-     * @return int64_t Timestamp in nanoseconds.
      */
     int64_t GetGoalStamp() const {
         return goal_info_.stamp;
@@ -111,22 +108,17 @@ public:
 
     /**
      * @brief Check if an action client has subscribed to feedback for the goal.
-     *
-     * @return true if feedback callback is set.
      */
     bool IsFeedbackAware() const;
 
     /**
      * @brief Check if an action client has requested the result for the goal.
-     *
-     * @return true if result awareness is set.
      */
     bool IsResultAware() const;
 
     /**
      * @brief Get a future to the goal result.
      *
-     * @return std::shared_future<WrappedResult> A future to the result.
      * @throws UnawareGoalHandleError If the goal handle is unaware of the
      * result.
      */
@@ -136,13 +128,6 @@ public:
 
     /**
      * @brief Construct a new ClientGoalHandle object.
-     *
-     * @note This constructor is public but should only be called by Client.
-     * Users should not create ClientGoalHandle instances directly.
-     *
-     * @param goal_info The goal information.
-     * @param feedback_callback Callback for feedback messages.
-     * @param result_callback Callback for result messages.
      */
     ClientGoalHandle(const GoalInfo& goal_info,
                      FeedbackCallback feedback_callback,
@@ -167,20 +152,28 @@ private:
     void Invalidate(const UnawareGoalHandleError& ex);
     bool IsInvalidated() const;
 
-    GoalInfo goal_info_; ///< Immutable identity and remote acceptance timestamp.
-    std::exception_ptr invalidate_exception_{nullptr}; ///< Local uncertainty, never terminal proof.
+    bool HasTerminalResult() const;
+    void SetOwnerRuntime(const std::shared_ptr<void>& runtime);
+    bool BelongsTo(const std::shared_ptr<void>& runtime) const;
+    void SetMonitorReleaseCallback(std::function<void()> callback);
 
-    bool is_result_aware_{false}; ///< A native result monitor has been installed.
-    bool promise_settled_{false}; ///< Promise has a remote value or a local exception.
-    bool terminal_received_{false}; ///< Only a matching remote terminal result sets this.
-    std::promise<WrappedResult> result_promise_; ///< One observable value or exception.
-    std::shared_future<WrappedResult> result_future_; ///< Shared immutable result channel.
+    GoalInfo goal_info_;  ///< Immutable identity and remote acceptance timestamp.
+    std::exception_ptr invalidate_exception_{nullptr};  ///< Local uncertainty, never terminal proof.
 
-    FeedbackCallback feedback_callback_{nullptr}; ///< User callback invoked outside locks.
-    ResultCallback result_callback_{nullptr}; ///< Receives actual terminal evidence only.
-    int8_t status_{static_cast<int8_t>(GoalStatus::ACCEPTED)}; ///< Observed remote status.
+    bool is_result_aware_{false};  ///< A native result monitor has been installed.
+    bool promise_settled_{false};  ///< Promise has a remote value or a local exception.
+    bool terminal_received_{false};  ///< Only a matching remote terminal result sets this.
+    std::promise<WrappedResult> result_promise_;  ///< One observable value or exception.
+    std::shared_future<WrappedResult> result_future_;  ///< Shared immutable result channel.
 
-    mutable std::recursive_mutex handle_mutex_; ///< Protects promise, status and callbacks.
+    FeedbackCallback feedback_callback_{nullptr};  ///< User callback invoked outside locks.
+    ResultCallback result_callback_{nullptr};  ///< Receives actual terminal evidence only.
+    int8_t status_{static_cast<int8_t>(GoalStatus::ACCEPTED)};  ///< Observed remote status.
+
+    std::weak_ptr<void> owner_runtime_;  ///< Owning Client::Runtime identity.
+    std::function<void()> on_monitor_release_;  ///< Fired when local monitoring stops.
+
+    mutable std::recursive_mutex handle_mutex_;  ///< Protects promise, status and callbacks.
 };
 
 template <typename ActionT>
@@ -189,19 +182,30 @@ ClientGoalHandle<ActionT>::ClientGoalHandle(const GoalInfo& goal_info,
                                             ResultCallback result_callback)
     : goal_info_(goal_info),
       result_future_(result_promise_.get_future()),
-      feedback_callback_(feedback_callback),
-      result_callback_(result_callback) {}
+      feedback_callback_(std::move(feedback_callback)),
+      result_callback_(std::move(result_callback)) {}
 
 template <typename ActionT>
 ClientGoalHandle<ActionT>::~ClientGoalHandle() {
     // Releasing a local handle cannot prove the remote goal has stopped.
+    std::function<void()> release_cb;
     try {
         std::lock_guard<std::recursive_mutex> lock(handle_mutex_);
+        release_cb = std::move(on_monitor_release_);
+        on_monitor_release_ = nullptr;
         if (!promise_settled_) {
-            result_promise_.set_exception(std::make_exception_ptr(UnawareGoalHandleError()));
+            result_promise_.set_exception(
+                std::make_exception_ptr(UnawareGoalHandleError()));
             promise_settled_ = true;
         }
-    } catch (...) {}
+    } catch (...) {
+    }
+    if (release_cb) {
+        try {
+            release_cb();
+        } catch (...) {
+        }
+    }
 }
 
 template <typename ActionT>
@@ -262,13 +266,25 @@ ClientGoalHandle<ActionT>::AsyncGetResult() {
 template <typename ActionT>
 void ClientGoalHandle<ActionT>::SetFeedbackCallback(FeedbackCallback callback) {
     std::lock_guard<std::recursive_mutex> lock(handle_mutex_);
-    feedback_callback_ = callback;
+    feedback_callback_ = std::move(callback);
 }
 
 template <typename ActionT>
 void ClientGoalHandle<ActionT>::SetResultCallback(ResultCallback callback) {
-    std::lock_guard<std::recursive_mutex> lock(handle_mutex_);
-    result_callback_ = callback;
+    WrappedResult ready_result;
+    bool invoke_now = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(handle_mutex_);
+        if (terminal_received_ && callback) {
+            ready_result = result_future_.get();
+            invoke_now = true;
+        } else {
+            result_callback_ = std::move(callback);
+        }
+    }
+    if (invoke_now) {
+        callback(ready_result);
+    }
 }
 
 template <typename ActionT>
@@ -282,7 +298,7 @@ void ClientGoalHandle<ActionT>::CallFeedbackCallback(
     }
     if (callback) {
         ADEBUG << "CallFeedbackCallback: calling user feedback callback";
-        callback(shared_this, feedback_message);
+        callback(std::move(shared_this), std::move(feedback_message));
     } else {
         ADEBUG << "CallFeedbackCallback: feedback callback is null";
     }
@@ -290,18 +306,35 @@ void ClientGoalHandle<ActionT>::CallFeedbackCallback(
 
 template <typename ActionT>
 bool ClientGoalHandle<ActionT>::SetResultAwareness(bool awareness) {
-    std::lock_guard<std::recursive_mutex> lock(handle_mutex_);
-    bool previous = is_result_aware_;
-    is_result_aware_ = awareness;
+    bool previous = false;
+    std::function<void()> release_cb;
+    {
+        std::lock_guard<std::recursive_mutex> lock(handle_mutex_);
+        previous = is_result_aware_;
+        is_result_aware_ = awareness;
+        if (!awareness) {
+            release_cb = std::move(on_monitor_release_);
+            on_monitor_release_ = nullptr;
+        }
+    }
+    if (release_cb) {
+        try {
+            release_cb();
+        } catch (...) {
+        }
+    }
     return previous;
 }
 
 template <typename ActionT>
 void ClientGoalHandle<ActionT>::SetStatus(int8_t status) {
     std::lock_guard<std::recursive_mutex> lock(handle_mutex_);
-    if (terminal_received_ || status_ == static_cast<int8_t>(GoalStatus::SUCCEEDED) ||
+    if (terminal_received_ ||
+        status_ == static_cast<int8_t>(GoalStatus::SUCCEEDED) ||
         status_ == static_cast<int8_t>(GoalStatus::CANCELED) ||
-        status_ == static_cast<int8_t>(GoalStatus::ABORTED)) return;
+        status_ == static_cast<int8_t>(GoalStatus::ABORTED)) {
+        return;
+    }
     status_ = status;
 }
 
@@ -310,13 +343,17 @@ void ClientGoalHandle<ActionT>::SetResult(const WrappedResult& wrapped_result) {
     const bool terminal = wrapped_result.code == ResultCode::SUCCEEDED ||
                           wrapped_result.code == ResultCode::CANCELED ||
                           wrapped_result.code == ResultCode::ABORTED;
-    if (!terminal || wrapped_result.goal_id != goal_info_.goal_id)
+    if (!terminal || wrapped_result.goal_id != goal_info_.goal_id) {
         throw std::runtime_error("result is not a matching remote terminal");
+    }
     ResultCallback callback;
     {
         std::lock_guard<std::recursive_mutex> lock(handle_mutex_);
-        if (terminal_received_) return;
+        if (terminal_received_) {
+            return;
+        }
         terminal_received_ = true;
+        on_monitor_release_ = nullptr;
         status_ = static_cast<int8_t>(wrapped_result.code);
         if (!promise_settled_) {
             result_promise_.set_value(wrapped_result);
@@ -326,19 +363,37 @@ void ClientGoalHandle<ActionT>::SetResult(const WrappedResult& wrapped_result) {
     }
     // A late real terminal still reaches cancellation ownership even when a
     // previously reported local exception cannot be replaced in the promise.
-    try { if (callback) callback(wrapped_result); }
-    catch (...) { AERROR << "native result callback threw"; }
+    try {
+        if (callback) {
+            callback(wrapped_result);
+        }
+    } catch (...) {
+        AERROR << "native result callback threw";
+    }
 }
 
 template <typename ActionT>
 void ClientGoalHandle<ActionT>::Invalidate(const UnawareGoalHandleError& ex) {
-    std::lock_guard<std::recursive_mutex> lock(handle_mutex_);
-    if (terminal_received_) return;
-    invalidate_exception_ = std::make_exception_ptr(ex);
-    is_result_aware_ = false;
-    if (!promise_settled_) {
-        result_promise_.set_exception(invalidate_exception_);
-        promise_settled_ = true;
+    std::function<void()> release_cb;
+    {
+        std::lock_guard<std::recursive_mutex> lock(handle_mutex_);
+        if (terminal_received_) {
+            return;
+        }
+        invalidate_exception_ = std::make_exception_ptr(ex);
+        is_result_aware_ = false;
+        release_cb = std::move(on_monitor_release_);
+        on_monitor_release_ = nullptr;
+        if (!promise_settled_) {
+            result_promise_.set_exception(invalidate_exception_);
+            promise_settled_ = true;
+        }
+    }
+    if (release_cb) {
+        try {
+            release_cb();
+        } catch (...) {
+        }
     }
 }
 
@@ -346,6 +401,37 @@ template <typename ActionT>
 bool ClientGoalHandle<ActionT>::IsInvalidated() const {
     std::lock_guard<std::recursive_mutex> lock(handle_mutex_);
     return invalidate_exception_ != nullptr;
+}
+
+template <typename ActionT>
+bool ClientGoalHandle<ActionT>::HasTerminalResult() const {
+    std::lock_guard<std::recursive_mutex> lock(handle_mutex_);
+    return terminal_received_;
+}
+
+template <typename ActionT>
+void ClientGoalHandle<ActionT>::SetOwnerRuntime(
+    const std::shared_ptr<void>& runtime) {
+    std::lock_guard<std::recursive_mutex> lock(handle_mutex_);
+    owner_runtime_ = runtime;
+}
+
+template <typename ActionT>
+bool ClientGoalHandle<ActionT>::BelongsTo(
+    const std::shared_ptr<void>& runtime) const {
+    std::lock_guard<std::recursive_mutex> lock(handle_mutex_);
+    auto locked = owner_runtime_.lock();
+    return locked != nullptr && locked == runtime;
+}
+
+template <typename ActionT>
+void ClientGoalHandle<ActionT>::SetMonitorReleaseCallback(
+    std::function<void()> callback) {
+    std::lock_guard<std::recursive_mutex> lock(handle_mutex_);
+    if (!is_result_aware_ || terminal_received_) {
+        return;
+    }
+    on_monitor_release_ = std::move(callback);
 }
 
 }  // namespace action

@@ -18,6 +18,7 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "autolink/action/server.hpp"
 #include "autolink/node/node.hpp"
@@ -40,6 +41,7 @@ namespace action {
  * to be canceled.
  * @param handle_accepted A callback that is called to give the user a handle
  * to the goal.
+ * @param options Optional server configuration (result TTL, cache cap).
  * @return std::shared_ptr<Server<ActionT>> A shared pointer to the created
  * server.
  */
@@ -48,9 +50,11 @@ std::shared_ptr<Server<ActionT>> CreateServer(
     std::shared_ptr<Node> node, const std::string& action_name,
     typename Server<ActionT>::GoalCallback handle_goal,
     typename Server<ActionT>::CancelCallback handle_cancel,
-    typename Server<ActionT>::AcceptedCallback handle_accepted) {
-    return std::make_shared<Server<ActionT>>(node, action_name, handle_goal,
-                                             handle_cancel, handle_accepted);
+    typename Server<ActionT>::AcceptedCallback handle_accepted,
+    const ServerOptions& options = ServerOptions()) {
+    return std::make_shared<Server<ActionT>>(
+        std::move(node), action_name, std::move(handle_goal),
+        std::move(handle_cancel), std::move(handle_accepted), options);
 }
 
 }  // namespace action

@@ -40,39 +40,55 @@ bool Block::TryLockForWrite() {
     return true;
 }
 
-bool Block::TryLockForRead() {
-    int32_t lock_num = lock_num_.load();
+bool Block::TryLockForRead(uint64_t expected_gen) {
+    int32_t lock_num = lock_num_.load(std::memory_order_acquire);
     if (lock_num < kRWLockFree) {
-        AINFO << "block is being written.";
+        ADEBUG << "block is being written.";
         return false;
     }
 
     int32_t try_times = 0;
     while (!lock_num_.compare_exchange_weak(lock_num, lock_num + 1,
                                             std::memory_order_acq_rel,
-                                            std::memory_order_relaxed)) {
+                                            std::memory_order_acquire)) {
         ++try_times;
         if (try_times == kMaxTryLockTimes) {
-            AINFO << "fail to add read lock num, curr num: " << lock_num;
+            ADEBUG << "fail to add read lock num, curr num: " << lock_num;
             return false;
         }
 
-        lock_num = lock_num_.load();
         if (lock_num < kRWLockFree) {
-            AINFO << "block is being written.";
+            ADEBUG << "block is being written.";
             return false;
         }
+    }
+
+    if (expected_gen != 0 &&
+        generation_.load(std::memory_order_acquire) != expected_gen) {
+        lock_num_.fetch_sub(1, std::memory_order_release);
+        return false;
     }
 
     return true;
 }
 
-void Block::ReleaseWriteLock() {
-    lock_num_.fetch_add(1);
+uint64_t Block::ReleaseWriteLock(bool published) {
+    uint64_t gen = generation_.load(std::memory_order_relaxed);
+    if (published) {
+        gen = generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    }
+    lock_num_.store(kRWLockFree, std::memory_order_release);
+    return gen;
+}
+
+uint64_t Block::ConvertWriteToReadLock() {
+    const uint64_t gen = generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    lock_num_.store(1, std::memory_order_release);
+    return gen;
 }
 
 void Block::ReleaseReadLock() {
-    lock_num_.fetch_sub(1);
+    lock_num_.fetch_sub(1, std::memory_order_release);
 }
 
 }  // namespace transport

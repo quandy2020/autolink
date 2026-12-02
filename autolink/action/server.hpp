@@ -16,14 +16,17 @@
 
 #pragma once
 
+#include <chrono>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
+#include "autolink/action/internal_executor.hpp"
 #include "autolink/action/internal_types.hpp"
 #include "autolink/action/server_goal_handle.hpp"
 #include "autolink/action/types.hpp"
@@ -33,17 +36,23 @@
 #include "autolink/node/writer.hpp"
 #include "autolink/service/service.hpp"
 #include "autolink/time/time.hpp"
+#include "autolink/transport/message/message_info.hpp"
 
 namespace autolink {
 namespace action {
 
 /**
  * @class Server
- * @brief Action server implementation.
+ * @brief Action server implementation aligned with ROS 2 action semantics.
  *
- * This class creates an action server that handles goal requests,
- * cancellations, and result requests. It uses autolink's Service and Channel
- * mechanisms.
+ * Key properties:
+ * - Event-driven deferred GetResult responses (zero client polling while active).
+ * - Safe shared State lifetime so surviving ServerGoalHandle instances never
+ *   dereference a destroyed Server.
+ * - ROS 2 goal state machine (ACCEPT_AND_EXECUTE vs ACCEPT_AND_DEFER, full
+ *   CancelGoalErrorCode reporting, terminal status broadcast in /status).
+ * - Bounded result cache with configurable result_timeout TTL (default 15m).
+ * - Pooled accepted-callback dispatch (no per-goal detached OS threads).
  *
  * @tparam ActionT The action type, which should have Goal, Feedback, and
  * Result types defined.
@@ -83,19 +92,23 @@ public:
      * @param handle_goal Callback to decide if a goal should be accepted.
      * @param handle_cancel Callback to decide if a goal should be canceled.
      * @param handle_accepted Callback called when a goal is accepted.
+     * @param options Optional server configuration (result TTL, cache cap).
      */
     Server(std::shared_ptr<Node> node, const std::string& action_name,
            GoalCallback handle_goal, CancelCallback handle_cancel,
-           AcceptedCallback handle_accepted)
-        : node_(node),
+           AcceptedCallback handle_accepted,
+           const ServerOptions& options = ServerOptions())
+        : node_(std::move(node)),
           action_name_(action_name),
-          handle_goal_(handle_goal),
-          handle_cancel_(handle_cancel),
-          handle_accepted_(handle_accepted) {
+          handle_goal_(std::move(handle_goal)),
+          handle_cancel_(std::move(handle_cancel)),
+          handle_accepted_(std::move(handle_accepted)),
+          state_(std::make_shared<State>(options)) {
         Init();
     }
 
     virtual ~Server() {
+        // Stop accepting new requests first.
         if (send_goal_service_) {
             send_goal_service_->destroy();
         }
@@ -105,13 +118,59 @@ public:
         if (get_result_service_) {
             get_result_service_->destroy();
         }
+
+        // Detach shared state so any surviving ServerGoalHandle safely no-ops.
+        if (state_) {
+            {
+                std::lock_guard<std::mutex> lock(state_->mutex);
+                state_->stopping = true;
+                state_->pending_result_requests.clear();
+            }
+            {
+                std::lock_guard<std::mutex> io_lock(state_->io_mutex);
+                state_->get_result_service.reset();
+                state_->feedback_writer.reset();
+                state_->status_writer.reset();
+            }
+        }
     }
 
     bool HasFeedbackSubscriber() {
-        return feedback_writer_ && feedback_writer_->HasReader();
+        auto writer = GetFeedbackWriter(state_);
+        return writer && writer->HasReader();
     }
 
 private:
+    struct StoredResult {
+        std::shared_ptr<Result> result;
+        GoalStatus status{GoalStatus::UNKNOWN};
+        std::chrono::steady_clock::time_point completed_at{};
+    };
+
+    struct State {
+        explicit State(const ServerOptions& opts) : options(opts) {}
+
+        ServerOptions options;
+        std::mutex mutex;
+        bool stopping{false};
+        std::unordered_map<GoalUUID, std::weak_ptr<GoalHandle>, GoalUUIDHash>
+            goal_handles;
+        std::unordered_map<GoalUUID, StoredResult, GoalUUIDHash> results;
+        std::deque<std::pair<GoalUUID, std::chrono::steady_clock::time_point>>
+            result_order;
+        std::unordered_map<GoalUUID, std::vector<transport::MessageInfo>,
+                           GoalUUIDHash>
+            pending_result_requests;
+
+        std::mutex io_mutex;
+        std::shared_ptr<Service<internal::GetResultRequest,
+                                internal::GetResultResponse<ActionT>>>
+            get_result_service;
+        std::shared_ptr<Writer<internal::FeedbackMessage<ActionT>>>
+            feedback_writer;
+        std::shared_ptr<Writer<internal::StatusMessage>> status_writer;
+    };
+
     void Init();
 
     // Service callbacks
@@ -123,19 +182,51 @@ private:
         const std::shared_ptr<internal::CancelGoalRequest>& request,
         std::shared_ptr<internal::CancelGoalResponse>& response);
 
-    void HandleGetResult(
+    void HandleGetResultDeferred(
         const std::shared_ptr<internal::GetResultRequest>& request,
-        std::shared_ptr<internal::GetResultResponse<ActionT>>& response);
+        const transport::MessageInfo& request_header);
 
-    // Goal handle callbacks
-    void OnTerminalState(const GoalUUID& uuid, std::shared_ptr<Result> result);
-    void OnExecuting(const GoalUUID& uuid);
-    void PublishFeedback(const GoalUUID& uuid,
-                         std::shared_ptr<Feedback> feedback);
+    // Static helpers operating purely on shared State (safe even after ~Server).
+    static void CleanupExpiredResultsLocked(
+        State& state, std::chrono::steady_clock::time_point now);
+    static void OnTerminalState(const std::shared_ptr<State>& state,
+                                const GoalUUID& uuid, GoalStatus final_status,
+                                std::shared_ptr<Result> result);
+    static void OnExecuting(const std::shared_ptr<State>& state,
+                            const GoalUUID& uuid);
+    static void PublishFeedback(const std::shared_ptr<State>& state,
+                                const GoalUUID& uuid,
+                                std::shared_ptr<Feedback> feedback);
+    static void PublishStatus(const std::shared_ptr<State>& state);
 
-    // Helper methods
-    void PublishStatus();
-    std::shared_ptr<GoalHandle> GetGoalHandle(const GoalUUID& uuid);
+    static std::shared_ptr<
+        Service<internal::GetResultRequest,
+                internal::GetResultResponse<ActionT>>>
+    GetResultService(const std::shared_ptr<State>& state) {
+        if (!state) {
+            return nullptr;
+        }
+        std::lock_guard<std::mutex> io_lock(state->io_mutex);
+        return state->get_result_service;
+    }
+
+    static std::shared_ptr<Writer<internal::FeedbackMessage<ActionT>>>
+    GetFeedbackWriter(const std::shared_ptr<State>& state) {
+        if (!state) {
+            return nullptr;
+        }
+        std::lock_guard<std::mutex> io_lock(state->io_mutex);
+        return state->feedback_writer;
+    }
+
+    static std::shared_ptr<Writer<internal::StatusMessage>> GetStatusWriter(
+        const std::shared_ptr<State>& state) {
+        if (!state) {
+            return nullptr;
+        }
+        std::lock_guard<std::mutex> io_lock(state->io_mutex);
+        return state->status_writer;
+    }
 
     std::shared_ptr<Node> node_;
     std::string action_name_;
@@ -143,6 +234,8 @@ private:
     GoalCallback handle_goal_;
     CancelCallback handle_cancel_;
     AcceptedCallback handle_accepted_;
+
+    std::shared_ptr<State> state_;
 
     // Services
     std::shared_ptr<
@@ -154,28 +247,31 @@ private:
     std::shared_ptr<Service<internal::GetResultRequest,
                             internal::GetResultResponse<ActionT>>>
         get_result_service_;
-
-    // Publishers
-    std::shared_ptr<Writer<internal::FeedbackMessage<ActionT>>>
-        feedback_writer_;
-    std::shared_ptr<Writer<internal::StatusMessage>> status_writer_;
-
-    // Goal handles
-    std::unordered_map<GoalUUID, std::weak_ptr<GoalHandle>> goal_handles_;
-    std::mutex goal_handles_mutex_;
-
-    // Results storage (stores both result and final status)
-    struct StoredResult {
-        std::shared_ptr<Result> result;
-        GoalStatus status;
-    };
-    std::unordered_map<GoalUUID, StoredResult> results_;
-    std::mutex results_mutex_;
 };
 
 template <typename ActionT>
 void Server<ActionT>::Init() {
-    std::string node_name = node_->Name();
+    // Create feedback and status writers before advertising services so early
+    // accepted goals can publish immediately.
+    auto feedback_writer =
+        node_->CreateWriter<internal::FeedbackMessage<ActionT>>(
+            action_name_ + "/feedback");
+    if (!feedback_writer) {
+        AERROR << "Server::Init: Failed to create feedback writer";
+    }
+
+    auto status_writer =
+        node_->CreateWriter<internal::StatusMessage>(action_name_ + "/status");
+    if (!status_writer) {
+        AERROR << "Server::Init: Failed to create status writer";
+    }
+
+    {
+        std::lock_guard<std::mutex> io_lock(state_->io_mutex);
+        state_->feedback_writer = std::move(feedback_writer);
+        state_->status_writer = std::move(status_writer);
+    }
+
     // Create SendGoal service
     send_goal_service_ = node_->CreateService<
         internal::SendGoalRequest<ActionT>, internal::SendGoalResponse>(
@@ -204,34 +300,46 @@ void Server<ActionT>::Init() {
         return;
     }
 
-    // Create GetResult service
-    get_result_service_ =
-        node_->CreateService<internal::GetResultRequest,
-                             internal::GetResultResponse<ActionT>>(
-            action_name_ + "/get_result",
-            [this](const std::shared_ptr<internal::GetResultRequest>& req,
-                   std::shared_ptr<internal::GetResultResponse<ActionT>>& res) {
-                this->HandleGetResult(req, res);
-            });
+    // Create deferred GetResult service (ROS 2 event-driven pattern)
+    get_result_service_ = node_->CreateDeferredService<
+        internal::GetResultRequest, internal::GetResultResponse<ActionT>>(
+        action_name_ + "/get_result",
+        [this](const std::shared_ptr<internal::GetResultRequest>& req,
+               const transport::MessageInfo& info) {
+            this->HandleGetResultDeferred(req, info);
+        });
 
     if (!get_result_service_) {
         AERROR << "Server::Init: failed to create get_result service";
         return;
     }
 
-    // Create feedback writer
-    std::string feedback_channel = action_name_ + "/feedback";
-    feedback_writer_ = node_->CreateWriter<internal::FeedbackMessage<ActionT>>(
-        feedback_channel);
-    if (!feedback_writer_) {
-        AERROR << "Server::Init: Failed to create feedback writer";
+    {
+        std::lock_guard<std::mutex> io_lock(state_->io_mutex);
+        state_->get_result_service = get_result_service_;
     }
+}
 
-    // Create status writer
-    status_writer_ =
-        node_->CreateWriter<internal::StatusMessage>(action_name_ + "/status");
-    if (!status_writer_) {
-        AERROR << "Server::Init: Failed to create status writer";
+template <typename ActionT>
+void Server<ActionT>::CleanupExpiredResultsLocked(
+    State& state, std::chrono::steady_clock::time_point now) {
+    const auto ttl = state.options.result_timeout;
+    const bool enforce_ttl = ttl > std::chrono::nanoseconds::zero();
+    const std::size_t max_entries = state.options.max_stored_results;
+
+    while (!state.result_order.empty()) {
+        const auto& front = state.result_order.front();
+        const bool expired = enforce_ttl && ((now - front.second) >= ttl);
+        const bool over_cap =
+            max_entries > 0 && state.results.size() > max_entries;
+        if (!expired && !over_cap) {
+            break;
+        }
+        auto it = state.results.find(front.first);
+        if (it != state.results.end() && it->second.completed_at == front.second) {
+            state.results.erase(it);
+        }
+        state.result_order.pop_front();
     }
 }
 
@@ -239,87 +347,99 @@ template <typename ActionT>
 void Server<ActionT>::HandleSendGoal(
     const std::shared_ptr<internal::SendGoalRequest<ActionT>>& request,
     std::shared_ptr<internal::SendGoalResponse>& response) {
-    ADEBUG << "Server::HandleSendGoal: ENTERED - checking request and response";
     if (!request || !response) {
         AERROR << "Server::HandleSendGoal: Invalid request or response";
         return;
     }
 
-    GoalUUID goal_id = request->goal_id;
-    ADEBUG << "Server::HandleSendGoal: received goal request for goal ID: "
-           << ToString(goal_id);
+    const GoalUUID goal_id = request->goal_id;
+    const auto now = std::chrono::steady_clock::now();
 
     // Deduplicate: transport may deliver the same SendGoal request more than
-    // once (e.g. same-process client/server). Do not re-accept or re-run
-    // handle_accepted_ for an already-known goal UUID.
+    // once. Do not re-accept or re-run handle_accepted_ for a known goal UUID.
     {
-        std::lock_guard<std::mutex> lock(results_mutex_);
-        if (results_.count(goal_id) > 0) {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        CleanupExpiredResultsLocked(*state_, now);
+        if (state_->results.find(goal_id) != state_->results.end()) {
             response->accepted = true;
             response->stamp = Time::Now().ToNanosecond();
-            ADEBUG << "HandleSendGoal: duplicate for completed goal ID: "
-                   << ToString(goal_id);
             return;
         }
-    }
-    {
-        std::lock_guard<std::mutex> lock(goal_handles_mutex_);
-        auto it = goal_handles_.find(goal_id);
-        if (it != goal_handles_.end() && it->second.lock()) {
-            response->accepted = true;
-            response->stamp = Time::Now().ToNanosecond();
-            ADEBUG << "HandleSendGoal: duplicate for active goal ID: "
-                   << ToString(goal_id);
-            return;
+        auto it = state_->goal_handles.find(goal_id);
+        if (it != state_->goal_handles.end()) {
+            if (it->second.lock()) {
+                response->accepted = true;
+                response->stamp = Time::Now().ToNanosecond();
+                return;
+            }
+            state_->goal_handles.erase(it);
         }
     }
 
     auto goal = std::make_shared<const Goal>(request->goal);
 
-    // Call user's goal callback
-    GoalResponse goal_response = handle_goal_(goal_id, goal);
-    ADEBUG << "HandleSendGoal: goal callback returned: "
-           << static_cast<int>(goal_response);
+    GoalResponse goal_response = GoalResponse::REJECT;
+    if (handle_goal_) {
+        goal_response = handle_goal_(goal_id, goal);
+    }
 
-    response->accepted = (goal_response == GoalResponse::ACCEPT_AND_EXECUTE ||
-                          goal_response == GoalResponse::ACCEPT_AND_DEFER);
+    const bool accepted = (goal_response == GoalResponse::ACCEPT_AND_EXECUTE ||
+                           goal_response == GoalResponse::ACCEPT_AND_DEFER);
+    response->accepted = accepted;
     response->stamp = Time::Now().ToNanosecond();
 
-    ADEBUG << "HandleSendGoal: response accepted=" << response->accepted
-           << " for goal ID: " << ToString(goal_id);
-
-    if (response->accepted) {
-        // Create goal handle
-        // Use std::bind to avoid lambda type issues in C++11
-        auto on_terminal =
-            std::bind(&Server<ActionT>::OnTerminalState, this,
-                      std::placeholders::_1, std::placeholders::_2);
-        auto on_exec = std::bind(&Server<ActionT>::OnExecuting, this,
-                                 std::placeholders::_1);
-        auto pub_feedback = std::bind(&Server<ActionT>::PublishFeedback, this,
-                                      goal_id, std::placeholders::_1);
-
-        auto goal_handle = std::make_shared<GoalHandle>(
-            goal_id, goal, on_terminal, on_exec, pub_feedback);
-
-        {
-            std::lock_guard<std::mutex> lock(goal_handles_mutex_);
-            goal_handles_[goal_id] = goal_handle;
-        }
-
-        // Defer accepted callback so HandleRequest can SendResponse first.
-        // Running accept/work inline held the service mutex and could delay or
-        // drop the accept reply (client then hits AsyncSendGoal 10s timeout).
-        if (handle_accepted_) {
-            auto accepted = handle_accepted_;
-            std::thread([accepted, goal_handle]() {
-                accepted(goal_handle);
-            }).detach();
-        }
-
-        // Publish status update
-        PublishStatus();
+    if (!accepted) {
+        return;
     }
+
+    // ROS 2 semantics: ACCEPT_AND_EXECUTE begins in EXECUTING; ACCEPT_AND_DEFER
+    // begins in ACCEPTED until handle->Execute() is called.
+    const GoalStatus initial_status =
+        (goal_response == GoalResponse::ACCEPT_AND_EXECUTE)
+            ? GoalStatus::EXECUTING
+            : GoalStatus::ACCEPTED;
+
+    std::weak_ptr<State> weak_state = state_;
+    auto on_terminal = [weak_state](const GoalUUID& id, GoalStatus final_status,
+                                    std::shared_ptr<Result> result) {
+        if (auto s = weak_state.lock()) {
+            Server<ActionT>::OnTerminalState(s, id, final_status,
+                                             std::move(result));
+        }
+    };
+    auto on_exec = [weak_state](const GoalUUID& id) {
+        if (auto s = weak_state.lock()) {
+            Server<ActionT>::OnExecuting(s, id);
+        }
+    };
+    auto pub_feedback = [weak_state, goal_id](std::shared_ptr<Feedback> fb) {
+        if (auto s = weak_state.lock()) {
+            Server<ActionT>::PublishFeedback(s, goal_id, std::move(fb));
+        }
+    };
+
+    auto goal_handle = std::make_shared<GoalHandle>(
+        goal_id, std::move(goal), initial_status, std::move(on_terminal),
+        std::move(on_exec), std::move(pub_feedback));
+
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        state_->goal_handles[goal_id] = goal_handle;
+    }
+
+    // Dispatch accepted callback onto the shared action executor so
+    // HandleRequest can send the SendGoalResponse immediately without
+    // spawning a per-goal detached OS thread.
+    if (handle_accepted_) {
+        auto accepted_cb = handle_accepted_;
+        internal::ActionExecutor::Instance().Post(
+            [accepted_cb = std::move(accepted_cb),
+             goal_handle = std::move(goal_handle)]() {
+                accepted_cb(goal_handle);
+            });
+    }
+
+    PublishStatus(state_);
 }
 
 template <typename ActionT>
@@ -331,196 +451,307 @@ void Server<ActionT>::HandleCancelGoal(
         return;
     }
 
-    GoalUUID goal_id = request->goal_id;
-
-    int32_t goals_canceling = 0;
-    auto try_cancel = [&](const std::shared_ptr<GoalHandle>& goal_handle) {
-        if (!goal_handle) {
-            return;
-        }
-        CancelResponse cancel_response = handle_cancel_(goal_handle);
-        if (cancel_response != CancelResponse::ACCEPT) {
-            return;
-        }
-        if (goal_handle->NotifyCancelRequestAccepted() ||
-            goal_handle->IsCanceling()) {
-            ++goals_canceling;
-            response->canceling_goal_ids.push_back(goal_handle->GetGoalId());
-        }
-    };
+    const GoalUUID goal_id = request->goal_id;
+    const auto now = std::chrono::steady_clock::now();
 
     if (IsZeroGoalUUID(goal_id)) {
-        std::lock_guard<std::mutex> lock(goal_handles_mutex_);
-        for (const auto& [uuid, weak_handle] : goal_handles_) {
-            (void)uuid;
-            try_cancel(weak_handle.lock());
+        // Snapshot active handles outside the lock before invoking user
+        // handle_cancel_ callbacks (prevents lock-inversion deadlocks).
+        std::vector<std::shared_ptr<GoalHandle>> active_handles;
+        {
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            CleanupExpiredResultsLocked(*state_, now);
+            active_handles.reserve(state_->goal_handles.size());
+            for (auto it = state_->goal_handles.begin();
+                 it != state_->goal_handles.end();) {
+                if (auto handle = it->second.lock()) {
+                    active_handles.push_back(std::move(handle));
+                    ++it;
+                } else {
+                    it = state_->goal_handles.erase(it);
+                }
+            }
         }
-    } else {
-        try_cancel(GetGoalHandle(goal_id));
-    }
 
-    response->goals_canceling = goals_canceling;
-    PublishStatus();
-}
+        int32_t attempted = 0;
+        int32_t goals_canceling = 0;
+        for (const auto& handle : active_handles) {
+            if (!handle->IsActive()) {
+                continue;
+            }
+            ++attempted;
+            const CancelResponse decision =
+                handle_cancel_ ? handle_cancel_(handle)
+                               : CancelResponse::REJECT;
+            if (decision == CancelResponse::ACCEPT &&
+                (handle->NotifyCancelRequestAccepted() ||
+                 handle->IsCanceling())) {
+                ++goals_canceling;
+                response->canceling_goal_ids.push_back(handle->GetGoalId());
+            }
+        }
 
-template <typename ActionT>
-void Server<ActionT>::HandleGetResult(
-    const std::shared_ptr<internal::GetResultRequest>& request,
-    std::shared_ptr<internal::GetResultResponse<ActionT>>& response) {
-    if (!request || !response) {
-        AERROR << "Invalid request or response in HandleGetResult";
+        response->goals_canceling = goals_canceling;
+        response->return_code = static_cast<int8_t>(
+            (attempted > 0 && goals_canceling == 0)
+                ? CancelGoalErrorCode::ERROR_REJECTED
+                : CancelGoalErrorCode::ERROR_NONE);
+        if (goals_canceling > 0) {
+            PublishStatus(state_);
+        }
         return;
     }
 
-    GoalUUID goal_id = request->goal_id;
-    ADEBUG << "HandleGetResult: request for goal ID: " << ToString(goal_id);
-
-    // First check if result is already stored (goal completed)
+    // Specific goal cancellation — return ROS 2 error codes accurately.
+    std::shared_ptr<GoalHandle> target_handle;
+    bool already_terminated = false;
     {
-        std::lock_guard<std::mutex> lock(results_mutex_);
-        if (results_.count(goal_id) > 0) {
-            const StoredResult& stored = results_[goal_id];
-            response->result = *stored.result;
-            response->status = static_cast<int8_t>(stored.status);
-            ADEBUG << "HandleGetResult: found result in storage for goal ID: "
-                   << ToString(goal_id)
-                   << " with status: " << static_cast<int>(stored.status);
-            return;
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        CleanupExpiredResultsLocked(*state_, now);
+        auto hit = state_->goal_handles.find(goal_id);
+        if (hit != state_->goal_handles.end()) {
+            target_handle = hit->second.lock();
+            if (!target_handle) {
+                state_->goal_handles.erase(hit);
+            }
+        }
+        if (!target_handle &&
+            state_->results.find(goal_id) != state_->results.end()) {
+            already_terminated = true;
         }
     }
 
-    // If result not found, check goal_handle status
-    std::shared_ptr<GoalHandle> goal_handle = GetGoalHandle(goal_id);
-    if (goal_handle) {
-        GoalStatus status = goal_handle->GetStatus();
-        response->status = static_cast<int8_t>(status);
+    if (!target_handle) {
+        response->goals_canceling = 0;
+        response->return_code = static_cast<int8_t>(
+            already_terminated ? CancelGoalErrorCode::ERROR_GOAL_TERMINATED
+                               : CancelGoalErrorCode::ERROR_UNKNOWN_GOAL_ID);
+        return;
+    }
 
-        // If goal is in terminal state but result not in storage yet,
-        // return default result (this shouldn't happen normally)
-        if (status == GoalStatus::SUCCEEDED || status == GoalStatus::CANCELED ||
-            status == GoalStatus::ABORTED) {
-            ADEBUG << "HandleGetResult: goal in terminal state but result not "
-                      "in storage. "
-                   << "Status: " << static_cast<int>(status);
-            // Result should be in storage, but if not, return default
-            // The result will be available on next request
-        } else {
-            ADEBUG << "HandleGetResult: goal not in terminal state yet. "
-                   << "Status: " << static_cast<int>(status);
-        }
+    if (!target_handle->IsActive()) {
+        response->goals_canceling = 0;
+        response->return_code =
+            static_cast<int8_t>(CancelGoalErrorCode::ERROR_GOAL_TERMINATED);
+        return;
+    }
+
+    const CancelResponse decision =
+        handle_cancel_ ? handle_cancel_(target_handle)
+                       : CancelResponse::REJECT;
+    if (decision != CancelResponse::ACCEPT) {
+        response->goals_canceling = 0;
+        response->return_code =
+            static_cast<int8_t>(CancelGoalErrorCode::ERROR_REJECTED);
+        return;
+    }
+
+    if (target_handle->NotifyCancelRequestAccepted() ||
+        target_handle->IsCanceling()) {
+        response->goals_canceling = 1;
+        response->canceling_goal_ids.push_back(target_handle->GetGoalId());
+        response->return_code =
+            static_cast<int8_t>(CancelGoalErrorCode::ERROR_NONE);
+        PublishStatus(state_);
     } else {
-        // Goal handle not found
-        AWARN << "HandleGetResult: goal handle not found for goal ID: "
-              << ToString(goal_id);
-        response->status = static_cast<int8_t>(GoalStatus::UNKNOWN);
+        response->goals_canceling = 0;
+        response->return_code =
+            static_cast<int8_t>(CancelGoalErrorCode::ERROR_GOAL_TERMINATED);
     }
 }
 
 template <typename ActionT>
-void Server<ActionT>::OnTerminalState(const GoalUUID& uuid,
-                                      std::shared_ptr<Result> result) {
-    // Get status from goal_handle before erasing it
-    GoalStatus final_status = GoalStatus::UNKNOWN;
+void Server<ActionT>::HandleGetResultDeferred(
+    const std::shared_ptr<internal::GetResultRequest>& request,
+    const transport::MessageInfo& request_header) {
+    if (!request) {
+        AERROR << "Invalid request in HandleGetResultDeferred";
+        return;
+    }
+
+    const GoalUUID goal_id = request->goal_id;
+    const auto now = std::chrono::steady_clock::now();
+    std::shared_ptr<internal::GetResultResponse<ActionT>> immediate_response;
+
     {
-        std::lock_guard<std::mutex> lock(goal_handles_mutex_);
-        auto it = goal_handles_.find(uuid);
-        if (it != goal_handles_.end()) {
-            auto goal_handle = it->second.lock();
-            if (goal_handle) {
-                final_status = goal_handle->GetStatus();
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (state_->stopping) {
+            return;
+        }
+        CleanupExpiredResultsLocked(*state_, now);
+
+        // 1. Already completed — reply immediately.
+        auto rit = state_->results.find(goal_id);
+        if (rit != state_->results.end()) {
+            immediate_response =
+                std::make_shared<internal::GetResultResponse<ActionT>>();
+            immediate_response->status =
+                static_cast<int8_t>(rit->second.status);
+            if (rit->second.result) {
+                immediate_response->result = *rit->second.result;
             }
-            goal_handles_.erase(uuid);
+        } else {
+            // 2. Active goal — defer response until OnTerminalState fires.
+            auto hit = state_->goal_handles.find(goal_id);
+            if (hit != state_->goal_handles.end() && hit->second.lock()) {
+                state_->pending_result_requests[goal_id].push_back(
+                    request_header);
+                return;
+            }
+            if (hit != state_->goal_handles.end()) {
+                state_->goal_handles.erase(hit);
+            }
+            // 3. Unknown goal — reply immediately with UNKNOWN.
+            immediate_response =
+                std::make_shared<internal::GetResultResponse<ActionT>>();
+            immediate_response->status =
+                static_cast<int8_t>(GoalStatus::UNKNOWN);
         }
     }
 
-    // Store result with status
+    if (immediate_response) {
+        if (auto svc = GetResultService(state_)) {
+            svc->SendDeferredResponse(request_header, immediate_response);
+        }
+    }
+}
+
+template <typename ActionT>
+void Server<ActionT>::OnTerminalState(const std::shared_ptr<State>& state,
+                                      const GoalUUID& uuid,
+                                      GoalStatus final_status,
+                                      std::shared_ptr<Result> result) {
+    if (!state) {
+        return;
+    }
+    if (!result) {
+        result = std::make_shared<Result>();
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<transport::MessageInfo> waiters;
+    bool stopping = false;
+
     {
-        std::lock_guard<std::mutex> lock(results_mutex_);
+        std::lock_guard<std::mutex> lock(state->mutex);
+        stopping = state->stopping;
+        state->goal_handles.erase(uuid);
+
         StoredResult stored;
         stored.result = result;
         stored.status = final_status;
-        results_[uuid] = stored;
-        ADEBUG << "OnTerminalState: stored result for goal ID: "
-               << ToString(uuid)
-               << " with status: " << static_cast<int>(final_status);
+        stored.completed_at = now;
+        state->results[uuid] = std::move(stored);
+        state->result_order.emplace_back(uuid, now);
+        CleanupExpiredResultsLocked(*state, now);
+
+        auto pit = state->pending_result_requests.find(uuid);
+        if (pit != state->pending_result_requests.end()) {
+            waiters = std::move(pit->second);
+            state->pending_result_requests.erase(pit);
+        }
     }
 
-    PublishStatus();
-}
-
-template <typename ActionT>
-void Server<ActionT>::OnExecuting(const GoalUUID& uuid) {
-    ADEBUG << "Server::OnExecuting: ENTERED for goal ID: " << ToString(uuid);
-    PublishStatus();
-    ADEBUG << "Server::OnExecuting: PublishStatus() returned, EXITING";
-}
-
-template <typename ActionT>
-void Server<ActionT>::PublishFeedback(const GoalUUID& uuid,
-                                      std::shared_ptr<Feedback> feedback) {
-    if (!feedback_writer_ || !feedback) {
-        AWARN
-            << "PublishFeedback: feedback_writer_ is null or feedback is null";
+    if (stopping) {
         return;
     }
 
-    // Always try to publish feedback, even if HasReader() returns false
-    // The reader might not be discovered yet, but we should still try
-    bool has_reader = feedback_writer_->HasReader();
-    ADEBUG << "PublishFeedback: attempting to publish feedback for goal ID: "
-           << ToString(uuid) << ", HasReader()=" << has_reader;
+    // Wake all deferred GetResult callers immediately (zero polling latency).
+    if (!waiters.empty()) {
+        if (auto svc = GetResultService(state)) {
+            auto response =
+                std::make_shared<internal::GetResultResponse<ActionT>>();
+            response->status = static_cast<int8_t>(final_status);
+            response->result = *result;
+            for (const auto& header : waiters) {
+                svc->SendDeferredResponse(header, response);
+            }
+        }
+    }
+
+    PublishStatus(state);
+}
+
+template <typename ActionT>
+void Server<ActionT>::OnExecuting(const std::shared_ptr<State>& state,
+                                  const GoalUUID& /*uuid*/) {
+    PublishStatus(state);
+}
+
+template <typename ActionT>
+void Server<ActionT>::PublishFeedback(const std::shared_ptr<State>& state,
+                                      const GoalUUID& uuid,
+                                      std::shared_ptr<Feedback> feedback) {
+    auto writer = GetFeedbackWriter(state);
+    if (!writer || !feedback) {
+        return;
+    }
 
     auto feedback_msg = std::make_shared<internal::FeedbackMessage<ActionT>>();
     feedback_msg->goal_id = uuid;
     feedback_msg->feedback = *feedback;
 
-    // Try to write even if HasReader() is false - reader might not be
-    // discovered yet
-    bool success = feedback_writer_->Write(feedback_msg);
-    if (!success) {
-        AWARN
-            << "PublishFeedback: failed to write feedback message for goal ID: "
-            << ToString(uuid) << ", HasReader()=" << has_reader;
-    } else {
-        ADEBUG
-            << "PublishFeedback: successfully published feedback for goal ID: "
-            << ToString(uuid) << ", progress: N/A";
+    if (!writer->Write(feedback_msg)) {
+        AWARN << "PublishFeedback: failed to write feedback message for goal "
+                 "ID: "
+              << ToString(uuid);
     }
 }
 
 template <typename ActionT>
-void Server<ActionT>::PublishStatus() {
-    if (!status_writer_) {
+void Server<ActionT>::PublishStatus(const std::shared_ptr<State>& state) {
+    auto writer = GetStatusWriter(state);
+    if (!writer) {
         return;
     }
 
     auto status_msg = std::make_shared<internal::StatusMessage>();
+    const auto now = std::chrono::steady_clock::now();
     {
-        std::lock_guard<std::mutex> lock(goal_handles_mutex_);
-        for (const auto& [uuid, weak_handle] : goal_handles_) {
-            auto handle = weak_handle.lock();
-            if (handle) {
-                GoalStatus status = handle->GetStatus();
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->stopping) {
+            return;
+        }
+        CleanupExpiredResultsLocked(*state, now);
+
+        status_msg->status_list.reserve(
+            state->goal_handles.size() +
+            std::min(state->results.size(),
+                     state->options.max_status_terminal_entries));
+
+        // 1. All active goals.
+        for (auto it = state->goal_handles.begin();
+             it != state->goal_handles.end();) {
+            if (auto handle = it->second.lock()) {
                 internal::GoalStatusInfo info;
-                info.goal_id = uuid;
-                info.status = static_cast<int8_t>(status);
+                info.goal_id = it->first;
+                info.status = static_cast<int8_t>(handle->GetStatus());
                 status_msg->status_list.push_back(info);
+                ++it;
+            } else {
+                it = state->goal_handles.erase(it);
+            }
+        }
+
+        // 2. Recent terminal goals (aligns with ROS 2 GoalStatusArray).
+        const std::size_t max_term = state->options.max_status_terminal_entries;
+        std::size_t added_term = 0;
+        for (auto rit = state->result_order.rbegin();
+             rit != state->result_order.rend() && added_term < max_term;
+             ++rit) {
+            auto found = state->results.find(rit->first);
+            if (found != state->results.end() &&
+                found->second.completed_at == rit->second) {
+                internal::GoalStatusInfo info;
+                info.goal_id = rit->first;
+                info.status = static_cast<int8_t>(found->second.status);
+                status_msg->status_list.push_back(info);
+                ++added_term;
             }
         }
     }
 
-    status_writer_->Write(status_msg);
-}
-
-template <typename ActionT>
-std::shared_ptr<typename Server<ActionT>::GoalHandle>
-Server<ActionT>::GetGoalHandle(const GoalUUID& uuid) {
-    std::lock_guard<std::mutex> lock(goal_handles_mutex_);
-    auto it = goal_handles_.find(uuid);
-    if (it != goal_handles_.end()) {
-        return it->second.lock();
-    }
-    return nullptr;
+    writer->Write(status_msg);
 }
 
 }  // namespace action

@@ -112,6 +112,10 @@ bool PosixSegment::OpenOrCreate() {
     }
 
     // create block buf
+    {
+        std::lock_guard<std::mutex> lg(block_buf_lock_);
+        block_buf_addrs_.assign(conf_.block_num(), nullptr);
+    }
     uint32_t i = 0;
     for (; i < conf_.block_num(); ++i) {
         uint8_t* addr =
@@ -124,11 +128,14 @@ bool PosixSegment::OpenOrCreate() {
             break;
         }
 
-        std::lock_guard<std::mutex> lg(block_buf_lock_);
         block_buf_addrs_[i] = addr;
     }
 
     // create arena block buf
+    {
+        std::lock_guard<std::mutex> _g(arena_block_buf_lock_);
+        arena_block_buf_addrs_.assign(ShmConf::ARENA_BLOCK_NUM, nullptr);
+    }
     uint32_t ai = 0;
     for (; ai < ShmConf::ARENA_BLOCK_NUM; ++ai) {
         uint8_t* addr = new (static_cast<char*>(managed_shm_) + sizeof(State) +
@@ -141,7 +148,6 @@ bool PosixSegment::OpenOrCreate() {
             break;
         }
 
-        std::lock_guard<std::mutex> _g(arena_block_buf_lock_);
         arena_block_buf_addrs_[ai] = addr;
     }
 
@@ -234,6 +240,10 @@ bool PosixSegment::OpenOnly() {
     }
 
     // get block buf
+    {
+        std::lock_guard<std::mutex> lg(block_buf_lock_);
+        block_buf_addrs_.assign(conf_.block_num(), nullptr);
+    }
     uint32_t i = 0;
     for (; i < conf_.block_num(); ++i) {
         uint8_t* addr = reinterpret_cast<uint8_t*>(
@@ -245,13 +255,16 @@ bool PosixSegment::OpenOnly() {
         if (addr == nullptr) {
             break;
         }
-        std::lock_guard<std::mutex> lg(block_buf_lock_);
         block_buf_addrs_[i] = addr;
     }
 
     // get arena block buf
+    {
+        std::lock_guard<std::mutex> _g(arena_block_buf_lock_);
+        arena_block_buf_addrs_.assign(ShmConf::ARENA_BLOCK_NUM, nullptr);
+    }
     uint32_t ai = 0;
-    for (; i < ShmConf::ARENA_BLOCK_NUM; ++ai) {
+    for (; ai < ShmConf::ARENA_BLOCK_NUM; ++ai) {
         uint8_t* addr = reinterpret_cast<uint8_t*>(
             static_cast<char*>(managed_shm_) + sizeof(State) +
             conf_.block_num() * sizeof(Block) +
@@ -262,7 +275,6 @@ bool PosixSegment::OpenOnly() {
         if (addr == nullptr) {
             break;
         }
-        std::lock_guard<std::mutex> _g(arena_block_buf_lock_);
         arena_block_buf_addrs_[ai] = addr;
     }
 

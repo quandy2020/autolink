@@ -50,6 +50,46 @@ TEST(ChannelBufferTest, Fetch) {
     EXPECT_EQ(4, *msg);
 }
 
+TEST(ChannelBufferTest, FifoStartsFromOldestQueuedMessage) {
+    ChannelBuffer<int> buffer(channel0,
+                             new CacheBuffer<std::shared_ptr<int>>(3));
+    for (int value = 1; value <= 3; ++value)
+        buffer.Buffer()->Fill(std::make_shared<int>(value));
+    std::shared_ptr<int> message;
+    uint64_t index = 0;
+    for (int value = 1; value <= 3; ++value) {
+        ASSERT_TRUE(buffer.Fetch(&index, message, true));
+        EXPECT_EQ(*message, value);
+        ++index;
+    }
+    EXPECT_FALSE(buffer.Fetch(&index, message, true));
+}
+
+TEST(ChannelBufferTest, FifoOverflowRetainsAvailableHistory) {
+    ChannelBuffer<int> buffer(channel0,
+                             new CacheBuffer<std::shared_ptr<int>>(2));
+    for (int value = 1; value <= 5; ++value)
+        buffer.Buffer()->Fill(std::make_shared<int>(value));
+    std::shared_ptr<int> message;
+    uint64_t index = 2;
+    ASSERT_TRUE(buffer.Fetch(&index, message, true));
+    EXPECT_EQ(*message, 4);
+    ++index;
+    ASSERT_TRUE(buffer.Fetch(&index, message, true));
+    EXPECT_EQ(*message, 5);
+}
+
+TEST(ChannelBufferTest, DefaultStartupRetainsLatestPolicy) {
+    ChannelBuffer<int> buffer(channel0,
+                             new CacheBuffer<std::shared_ptr<int>>(3));
+    for (int value = 1; value <= 3; ++value)
+        buffer.Buffer()->Fill(std::make_shared<int>(value));
+    std::shared_ptr<int> message;
+    uint64_t index = 0;
+    ASSERT_TRUE(buffer.Fetch(&index, message));
+    EXPECT_EQ(*message, 3);
+}
+
 TEST(ChannelBufferTest, Latest) {
     auto cache_buffer = new CacheBuffer<std::shared_ptr<int>>(10);
     auto buffer = std::make_shared<ChannelBuffer<int>>(channel0, cache_buffer);

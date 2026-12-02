@@ -140,6 +140,9 @@ public:
         }
 
         DebugMsg("Received request for goal acceptance");
+        if (IsActive(current_handle_) || IsRunning()) {
+            return autolink::action::GoalResponse::ACCEPT_AND_DEFER;
+        }
         return autolink::action::GoalResponse::ACCEPT_AND_EXECUTE;
     }
 
@@ -148,6 +151,7 @@ public:
      * If not set, all goals are accepted when server is active.
      */
     void SetGoalCallback(GoalCallback cb) {
+        std::lock_guard<std::recursive_mutex> lock(update_mutex_);
         goal_callback_ = std::move(cb);
     }
 
@@ -249,8 +253,14 @@ public:
      * @brief Computed background work and processes stop requests
      */
     void Work() {
-        while (autolink::OK() && !stop_execution_ &&
-               (IsActive(current_handle_) || IsActive(pending_handle_))) {
+        auto should_continue = [this]() {
+            std::lock_guard<std::recursive_mutex> lock(update_mutex_);
+            return autolink::OK() && !stop_execution_ &&
+                   (IsActive(current_handle_) || IsActive(pending_handle_));
+        };
+
+        while (should_continue()) {
+            bool current_active = false;
             {
                 std::lock_guard<std::recursive_mutex> lock(update_mutex_);
                 if (IsActive(pending_handle_) &&
@@ -260,9 +270,10 @@ public:
                         "Preemption: switching to pending goal before execute");
                     AcceptPendingGoal();
                 }
+                current_active = IsActive(current_handle_);
             }
 
-            if (!IsActive(current_handle_)) {
+            if (!current_active) {
                 DebugMsg("Done processing available goals.");
                 break;
             }
@@ -326,17 +337,22 @@ public:
      */
     void Deactivate() {
         DebugMsg("Deactivating...");
+        std::future<void> future_to_wait;
+        bool was_running = false;
         {
             std::lock_guard<std::recursive_mutex> lock(update_mutex_);
             server_active_ = false;
             stop_execution_ = true;
+            if (!execution_future_.valid()) {
+                return;
+            }
+            was_running =
+                (execution_future_.wait_for(std::chrono::milliseconds(0)) ==
+                 std::future_status::timeout);
+            future_to_wait = std::move(execution_future_);
         }
 
-        if (!execution_future_.valid()) {
-            return;
-        }
-
-        if (IsRunning()) {
+        if (was_running) {
             WarnMsg(
                 "Requested to deactivate server but goal is still "
                 "executing."
@@ -346,10 +362,13 @@ public:
 
         using namespace std::chrono;  // NOLINT
         auto start_time = steady_clock::now();
-        while (execution_future_.wait_for(milliseconds(100)) !=
+        bool timeout_notified = false;
+        while (future_to_wait.wait_for(milliseconds(100)) !=
                std::future_status::ready) {
             InfoMsg("Waiting for async process to finish.");
-            if (steady_clock::now() - start_time >= server_timeout_) {
+            if (!timeout_notified &&
+                steady_clock::now() - start_time >= server_timeout_) {
+                timeout_notified = true;
                 TerminateAll();
                 if (completion_callback_) {
                     completion_callback_();
@@ -368,6 +387,7 @@ public:
      * @return bool If its running or not
      */
     bool IsRunning() {
+        std::lock_guard<std::recursive_mutex> lock(update_mutex_);
         return execution_future_.valid() &&
                (execution_future_.wait_for(std::chrono::milliseconds(0)) ==
                 std::future_status::timeout);
@@ -534,13 +554,18 @@ public:
      * @param feedback A feedback object to send to the clients
      */
     void PublishFeedback(std::shared_ptr<typename ActionT::Feedback> feedback) {
-        if (!IsActive(current_handle_)) {
+        std::shared_ptr<autolink::action::ServerGoalHandle<ActionT>> handle;
+        {
+            std::lock_guard<std::recursive_mutex> lock(update_mutex_);
+            handle = current_handle_;
+        }
+        if (!IsActive(handle)) {
             ErrorMsg(
                 "Trying to publish feedback when the current goal handle "
                 "is not active");
             return;
         }
-        current_handle_->PublishFeedback(feedback);
+        handle->PublishFeedback(std::move(feedback));
     }
 
     bool HasFeedbackSubscriber() const {
