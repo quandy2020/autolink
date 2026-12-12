@@ -85,7 +85,7 @@ if(AUTOLINK_BUILD_TOOLS)
     COMMAND sh "${_civetweb_prepare}" "${_civetweb_source}" "${_civetweb_patch}" "${_civetweb_prepared}"
     DEPENDS "${_civetweb_source}" "${_civetweb_patch}" "${_civetweb_prepare}"
     VERBATIM)
-  add_library(civetweb STATIC "${_civetweb_prepared}")
+  add_library(civetweb SHARED "${_civetweb_prepared}")
   target_include_directories(civetweb
     PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/civetweb/include"
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/civetweb/src"

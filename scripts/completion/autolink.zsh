@@ -4,7 +4,7 @@
 
 _autolink() {
   local -a top
-  top=(channel node service action param recorder launch monitor doctor completion)
+  top=(channel node service action param recorder launch monitor performance doctor completion)
 
   local cmd sub
   cmd=${words[2]}
@@ -63,6 +63,14 @@ _autolink() {
       ;;
     monitor)
       _arguments '(-c --channel)'{-c,--channel}'[Channel filter]:channel:'
+      ;;
+    performance)
+      _arguments \
+        '(-i --interval)'{-i,--interval}'[Sample period in seconds]:seconds:' \
+        '(-n --count)'{-n,--count}'[Number of samples]:n:' \
+        '--json[Print the rolling window as JSON]' \
+        '(-o --dump)'{-o,--dump}'[Append JSON lines]:file:_files' \
+        '*'{-p,--process}'[Process name substring]:name:'
       ;;
   esac
 }

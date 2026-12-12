@@ -12,7 +12,7 @@ _autolink_completions() {
     prev="${COMP_WORDS[COMP_CWORD-1]}"
   fi
 
-  local top="channel node service action param recorder launch monitor doctor completion"
+  local top="channel node service action param recorder launch monitor performance doctor completion"
   local i=1 cmd="" sub=""
   while [[ $i -lt ${#COMP_WORDS[@]} ]]; do
     local w="${COMP_WORDS[$i]}"
@@ -43,6 +43,7 @@ _autolink_completions() {
       recorder) COMPREPLY=( $(compgen -W "info play record split recover" -- "$cur") ) ;;
       launch) COMPREPLY=( $(compgen -W "start stop list" -- "$cur") ) ;;
       monitor|doctor) COMPREPLY=( $(compgen -W "--help -h" -- "$cur") ) ;;
+      performance) COMPREPLY=( $(compgen -W "-i --interval -n --count --json -o --dump -p --process --help -h" -- "$cur") ) ;;
       completion) COMPREPLY=( $(compgen -W "bash zsh" -- "$cur") ) ;;
       *) COMPREPLY=() ;;
     esac

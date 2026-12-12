@@ -25,6 +25,7 @@
 #include "autolink/tools/cli/cmd_monitor.hpp"
 #include "autolink/tools/cli/cmd_node.hpp"
 #include "autolink/tools/cli/cmd_param.hpp"
+#include "autolink/tools/cli/cmd_performance.hpp"
 #include "autolink/tools/cli/cmd_recorder.hpp"
 #include "autolink/tools/cli/cmd_service.hpp"
 #include "autolink/tools/cli/discovery_wait.hpp"
@@ -45,6 +46,7 @@ int main(int argc, char** argv) {
     autolink::tools::SetupBridge(app);
     autolink::tools::SetupLaunch(app);
     autolink::tools::SetupMonitor(app);
+    autolink::tools::SetupPerformance(app);
     autolink::tools::SetupDoctor(app);
     autolink::tools::SetupCompletion(app);
 

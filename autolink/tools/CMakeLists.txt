@@ -19,7 +19,7 @@ list(APPEND _bridge_srcs
   "${CMAKE_CURRENT_SOURCE_DIR}/cli/proto_json.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/cli/cmd_bridge.cpp")
 
-add_library(autolink_websocket_bridge STATIC ${_bridge_srcs})
+add_library(autolink_websocket_bridge SHARED ${_bridge_srcs})
 target_include_directories(autolink_websocket_bridge BEFORE PUBLIC
   "${AUTOLINK_ROOT_DIR}/thirdparty/CLI11/include")
 target_link_libraries(autolink_websocket_bridge
