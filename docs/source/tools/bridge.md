@@ -1,6 +1,6 @@
 # Autolink WebSocket Bridge
 
-Bridge 把 Autolink 的实时话题、连接图和交互接口提供给独立调试客户端。服务端使用 CivetWeb、nlohmann/json 和 Autolink 原生接口。客户端协商 `autolink.websocket.v1` 子协议，连接路径为 `/`。握手必须提供此子协议，原客户端需要更新握手配置。
+Bridge 把 Autolink 的实时话题、连接图和交互接口提供给独立调试客户端。服务端使用 CivetWeb、nlohmann/json 和 Autolink 原生接口。连接路径为 `/`。`--protocol` 二选一：默认 `autolink` 只接受 `autolink.websocket.v1`，`foxglove` 只接受 `foxglove.websocket.v1`。`foxglove` 时，点云、图像、激光、地图、坐标、路径、位姿和 Marker 会转成 `bridge/proto` 里的 protobuf 再公告，其余话题仍按原来的编码发出。
 
 ## 启动
 
@@ -16,7 +16,8 @@ autolink_bridge --call-service-whitelist 'example/.*' \
 |---|---|---|
 | `--host` | `127.0.0.1` | 绑定地址 |
 | `-p, --port` | `8765` | WebSocket 端口 |
-| `--encoding` | `protobuf` | 出站话题编码，可选 `json` |
+| `--protocol` | `autolink` | 子协议二选一：`autolink` 或 `foxglove` |
+| `--encoding` | `protobuf` | 出站话题编码，可选 `json`。`foxglove` 协议下已转换的话题固定为 `protobuf` |
 | `--allow-raw-topics` | 关闭 | 公告并转发原生 `RawMessage` 话题，启用 `rawTopics` 能力 |
 | `--allow-raw-publish` | 关闭 | 允许客户端在发布白名单内发布原始字节，启用 `clientPublishRaw` 能力 |
 | `--name` | `autolink_bridge` | 客户端看到的服务名称 |
@@ -75,7 +76,7 @@ flowchart LR
 - 发现层的频道 Writer 变化，以及连接图启用时的节点、可见 Reader 和服务端变化，会唤醒主线程提前读取拓扑快照。快照仍基于发现层的完整状态。同一次主线程唤醒前的通知合并处理，500 毫秒周期扫描继续校准状态。
 - 首个订阅到来时唤醒主线程创建 Reader。最后一个订阅取消或连接断开时同样唤醒主线程释放 Reader。服务端按频道索引活跃订阅，只向该频道的连接排队数据。订阅变化不会提高时钟广播频率。Protobuf 载荷在队列间共享，socket 写入在各自的发送线程中处理。JSON 模式按公告时解析的描述符转码，同名类型的不同版本可以同时出现在不同话题。客户端发布和 RPC 同样按各自公告的描述符校验载荷。
 - 每个连接分别维护数据队列和控制队列。正在写出的数据帧占用预算直至写入结束。若新话题帧与正在写出的数据帧合计已超过预算，直接丢弃新话题帧。其余情况下从队头淘汰最旧的排队帧直到有空间。控制帧有独立的 32 MiB 队列预算，溢出时结束该连接。默认按入队顺序合并两条队列。开启 `--prioritize-control` 后，控制帧可越过排队中的数据帧，各队列内部仍按入队顺序发送。发送线程写完当前帧后才选择下一帧。正在写出的控制帧和 socket 缓冲单独占用内存。
-- 时钟广播间隔为 200 毫秒。每个连接只保留一条尚未发送的最新时钟帧，占用数据队列预算。空间不足时跳过本次时钟帧。诊断字段 `clockFramesCoalesced` 统计被较新时钟替换的帧。
+- 时钟广播使用单调时钟以 200 毫秒间隔调度。开启 `--publish-time` 后，时钟帧和出站话题帧均读取 Autolink 运行时时钟。运行在 `MODE_MOCK` 时沿用运行时接收的 `/clock`，时间可保持不动或向前、向后跳转。每个连接只保留一条尚未发送的最新时钟帧，占用数据队列预算。空间不足时跳过本次时钟帧。诊断字段 `clockFramesCoalesced` 统计被较新时钟替换的帧。
 - 发送话题帧时，底层在同一次连接写锁内先发送 WebSocket 帧头与订阅帧头，再直接发送共享载荷。每个订阅者仍有自己的订阅 ID 和时间戳，发送线程无需拼接整条消息。
 - 发送线程写出一帧时，帧头与载荷共用从取得连接写锁起计的 `--send-timeout-ms` 期限。部分写入不会重置期限。超时或短写会中断连接并唤醒接收线程，防止后续帧接在写入不完整的帧之后。
 - JSON 模式在转码前确认至少一个订阅可接收当前样本，广播时再检查一次。取消最后一个订阅、撤销频道或所有订阅暂时限频时，Reader 回调可以跳过转码。

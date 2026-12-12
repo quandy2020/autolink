@@ -883,10 +883,25 @@ async def check_json_schemas(args, prefix):
         pending = dict(expected.values())
         while pending:
             frame = await receive(ws, topic_frame)
-            _, subscription_id, _ = struct.unpack_from("<BIQ", frame)
+            _, subscription_id, timestamp = struct.unpack_from("<BIQ", frame)
             if subscription_id in pending:
+                assert timestamp == 0, "topic timestamp advanced while the mock clock was paused"
                 actual = json.loads(frame[13:])
                 assert actual == pending.pop(subscription_id), actual
+        assert "time" in info["capabilities"]
+        publisher = await command(ws, "advertise", "clientAdvertiseResult",
+                                  channelId=89, topic="/clock", encoding="json",
+                                  schemaName="autolink.proto.Clock")
+        assert publisher["ok"]
+        for timestamp in (5_000_000_000, 2_000_000_000):
+            published = await command(ws, "publish", "publishResult",
+                                      channelId=89, value={"clock": str(timestamp)})
+            assert published["ok"]
+            await receive(ws, lambda value: isinstance(value, bytes)
+                          and len(value) == 9
+                          and struct.unpack("<BQ", value) == (2, timestamp))
+            await receive(ws, lambda value: topic_frame(value)
+                          and struct.unpack_from("<Q", value, 5)[0] == timestamp)
         limited = await command(ws, "subscribe", "subscribeResult", subscriptions=[
             {"id": 101, "channelId": older, "minIntervalMs": 60_000},
         ])
@@ -1408,6 +1423,13 @@ async def run_fixture(build_dir, tls_certificate, tls_ca, bridge_executable=None
                 await check_control_round_robin(args)
                 await check_inline_publication(args, prefix)
                 json_port = loopback_port()
+                mock_conf_dir = work / "mock_runtime" / "conf"
+                mock_conf_dir.mkdir(parents=True)
+                config = (root / "autolink/conf/autolink.pb.conf").read_text()
+                assert config.count("clock_mode: MODE_AUTOLINK") == 1
+                (mock_conf_dir / "autolink.pb.conf").write_text(
+                    config.replace("clock_mode: MODE_AUTOLINK", "clock_mode: MODE_MOCK"))
+                mock_env = dict(env, AUTOLINK_PATH=str(mock_conf_dir.parent))
                 json_command = [
                     str(bridge), "--host", "127.0.0.1", "--port", str(json_port),
                     "--encoding", "json", "--topic-whitelist", re.escape(prefix) + "/(version_.*|raw)",
@@ -1415,13 +1437,15 @@ async def run_fixture(build_dir, tls_certificate, tls_ca, bridge_executable=None
                     "--auth-token-file", str(token), "--allowed-origin", origin,
                     "--send-timeout-ms", "1500",
                     "--max-clients", "2",
+                    "--publish-time", "--capability", "time",
+                    "--capability", "clientPublish", "--client-topic-whitelist", "/clock",
                     "--capability", "parameters", "--allow-parameter-write",
                     "--parameter-whitelist", re.escape(args.parameter),
                 ]
                 if tls_certificate:
                     json_command += ["--tls-certificate", str(Path(tls_certificate).resolve())]
                 with ExitStack() as json_stack:
-                    json_server = launch(json_stack, json_command, json_log, env)
+                    json_server = launch(json_stack, json_command, json_log, mock_env)
                     await wait_ready(json_server, json_log, "Autolink bridge listening on")
                     json_args = argparse.Namespace(
                         **dict(vars(args), url=f"{scheme}://127.0.0.1:{json_port}/"))

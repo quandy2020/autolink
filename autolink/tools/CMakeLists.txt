@@ -19,9 +19,32 @@ list(APPEND _bridge_srcs
   "${CMAKE_CURRENT_SOURCE_DIR}/cli/proto_json.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/cli/cmd_bridge.cpp")
 
-add_library(autolink_websocket_bridge SHARED ${_bridge_srcs})
+find_package(Protobuf REQUIRED)
+set(_fox_gen "${CMAKE_CURRENT_BINARY_DIR}/generated")
+file(GLOB _fox_protos CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/bridge/proto/*.proto")
+set(_fox_srcs "")
+foreach(_proto IN LISTS _fox_protos)
+  get_filename_component(_name "${_proto}" NAME_WE)
+  set(_cc "${_fox_gen}/${_name}.pb.cc")
+  set(_h "${_fox_gen}/${_name}.pb.h")
+  add_custom_command(
+    OUTPUT "${_cc}" "${_h}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_fox_gen}"
+    COMMAND ${Protobuf_PROTOC_EXECUTABLE}
+      --cpp_out=${_fox_gen}
+      -I "${CMAKE_CURRENT_SOURCE_DIR}/bridge/proto"
+      -I ${Protobuf_INCLUDE_DIRS}
+      "${_proto}"
+    DEPENDS "${_proto}"
+    VERBATIM)
+  list(APPEND _fox_srcs "${_cc}")
+endforeach()
+
+add_library(autolink_websocket_bridge SHARED ${_bridge_srcs} ${_fox_srcs})
 target_include_directories(autolink_websocket_bridge BEFORE PUBLIC
-  "${AUTOLINK_ROOT_DIR}/thirdparty/CLI11/include")
+  "${AUTOLINK_ROOT_DIR}/thirdparty/CLI11/include"
+  PRIVATE "${_fox_gen}")
 target_link_libraries(autolink_websocket_bridge
   PUBLIC autolink
   PRIVATE civetweb nlohmann_json::nlohmann_json)

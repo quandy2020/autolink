@@ -68,6 +68,24 @@ CRoutine::~CRoutine() {
     context_ = nullptr;
 }
 
+void CRoutine::Yield(const RoutineState& state) {
+    auto* routine = GetCurrentRoutine();
+    routine->set_state(state);
+    SwapContext(routine->GetStack(), GetMainStack());
+}
+
+void CRoutine::Yield() {
+    SwapContext(GetCurrentRoutine()->GetStack(), GetMainStack());
+}
+
+CRoutine* CRoutine::GetCurrentRoutine() {
+    return current_routine_;
+}
+
+char** CRoutine::GetMainStack() {
+    return &main_stack_;
+}
+
 RoutineState CRoutine::Resume() {
     if (autolink_unlikely(force_stop_)) {
         state_ = RoutineState::FINISHED;

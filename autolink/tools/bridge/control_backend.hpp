@@ -31,7 +31,7 @@ public:
     virtual nlohmann::json Handle(
         ClientId client, const nlohmann::json& request, std::string binary,
         std::chrono::steady_clock::time_point deadline,
-        std::string* binary_reply) = 0;
+        std::string* binary_reply, std::vector<ControlReply>* notices) = 0;
     virtual nlohmann::json FetchAsset(const nlohmann::json& request,
                                      std::string* binary_reply) const = 0;
     virtual void PruneClients(

@@ -42,10 +42,13 @@ void RunBridge(const bridge::BridgeOptions& options) {
         std::cerr << "Failed to start Autolink bridge\n";
         throw CLI::RuntimeError(1);
     }
+    const char* protocols = options.subprotocol == "foxglove"
+                                ? bridge::kFoxgloveSubprotocol
+                                : bridge::kSubprotocol;
     std::cout << "Autolink bridge listening on "
               << (options.tls_certificate.empty() ? "ws://" : "wss://")
               << options.host << ':' << options.port << " (" << options.encoding
-              << ")\n"
+              << ", " << protocols << ")\n"
               << std::flush;
     while (!stop_requested && OK()) {
         bridge.Refresh();
@@ -63,6 +66,10 @@ void ConfigureBridge(CLI::App& app) {
         ->capture_default_str();
     app.add_option("--encoding", options->encoding, "Payload encoding")
         ->check(CLI::IsMember({"protobuf", "json"}))
+        ->capture_default_str();
+    app.add_option("--protocol", options->subprotocol,
+                   "Subprotocol to offer: autolink or foxglove")
+        ->check(CLI::IsMember({"autolink", "foxglove"}))
         ->capture_default_str();
     app.add_option("--name", options->server_name, "Name shown to clients")
         ->capture_default_str();

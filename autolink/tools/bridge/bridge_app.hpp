@@ -7,13 +7,16 @@
 #include <chrono>
 #include <memory>
 #include <regex>
+#include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
 #include "autolink/autolink.hpp"
 #include "autolink/service_discovery/specific_manager/manager.hpp"
 #include "autolink/tools/bridge/bridge_protocol.hpp"
+#include "autolink/tools/bridge/foxglove_adapt.hpp"
 #include "autolink/tools/bridge/websocket_server.hpp"
 
 namespace autolink {
@@ -36,17 +39,27 @@ public:
     void Stop();
 
 private:
+    using WriterSet = std::set<std::tuple<std::string, int32_t, uint64_t>>;
+
     struct ChannelEntry {
         bridge::ChannelId id;
         std::string message_type;
         std::string proto_desc;
         std::shared_ptr<const bridge::ProtobufSchema> json_codec;
+        WriterSet retained_writers;
+        bridge::ReaderQos reader_qos;
+        std::shared_ptr<const bridge::ProtobufSchema> foxglove_source;
+        bridge::FoxgloveKind foxglove = bridge::FoxgloveKind::kNone;
         bool reading = false;
+        std::chrono::steady_clock::time_point retry_reader_at{};
     };
 
     void RemoveReader(const std::string& topic, ChannelEntry& entry);
     void RefreshTopology(bool graph_requested);
     void CreateReader(const std::string& topic, ChannelEntry& entry);
+    void AddMetricsChannels();
+    void PublishMetrics(const bridge::WebSocketServer::Demand& demand,
+                        std::chrono::steady_clock::time_point now);
 
     bridge::BridgeOptions options_;
     std::vector<std::regex> topic_whitelist_;
@@ -59,6 +72,9 @@ private:
     uint32_t pending_queue_size_ = 50;
     std::chrono::steady_clock::time_point next_discovery_{};
     std::chrono::steady_clock::time_point next_clock_{};
+    std::chrono::steady_clock::time_point next_metrics_{};
+    bridge::ChannelId system_info_channel_ = 0;
+    bridge::ChannelId client_count_channel_ = 0;
     uint64_t demand_revision_ = 0;
     bool graph_requested_ = false;
 };

@@ -52,6 +52,7 @@ constexpr size_t kMaxAssetBytes = 8 * 1024 * 1024;
 constexpr uint64_t kMaxAssetOffset = 9'007'199'254'740'991;
 constexpr size_t kMaxPayloadBytes = 16 * 1024 * 1024;
 constexpr size_t kServicePageTarget = 1024 * 1024;
+constexpr auto kServiceListRefreshInterval = 100ms;
 constexpr size_t kMaxParameterWatches = 64;
 constexpr size_t kMaxParameterNameBytes = 32 * 1024;
 constexpr size_t kMaxParameterEntryBytes = 256 * 1024;
@@ -59,6 +60,8 @@ constexpr size_t kParameterResponseBudget = 8 * 1024 * 1024;
 constexpr size_t kMaxPublications = 16;
 constexpr auto kParameterBatchBudget = 2s;
 constexpr auto kParameterPollBudget = 1100ms;
+constexpr auto kParameterPollNodeBudget = 350ms;
+constexpr size_t kParameterPollNodesPerRound = 4;
 
 Json Error(std::string message) {
     return {{"op", "status"}, {"level", 2}, {"message", std::move(message)}};
@@ -287,7 +290,8 @@ template <typename Request, typename Response>
 std::shared_ptr<Response> Call(
     const std::shared_ptr<Node>& node, const std::string& service,
     std::shared_ptr<Request> request,
-    Clock::time_point deadline = Clock::time_point::max()) {
+    Clock::time_point deadline = Clock::time_point::max(),
+    bool* timed_out = nullptr) {
     // One-shot calls retire pending requests and transport endpoints on return.
     if (Clock::now() >= deadline) {
         return nullptr;
@@ -310,8 +314,14 @@ std::shared_ptr<Response> Call(
         return nullptr;
     }
     auto future = client.AsyncSendRequest(std::move(request));
-    if (!future.valid() ||
-        future.wait_until(response_deadline) != std::future_status::ready) {
+    if (!future.valid()) {
+        return nullptr;
+    }
+    const auto status = future.wait_until(response_deadline);
+    if (status != std::future_status::ready) {
+        if (timed_out) {
+            *timed_out = status == std::future_status::timeout;
+        }
         return nullptr;
     }
     return future.get();
@@ -388,6 +398,13 @@ EncodedParameter EncodeParameter(const std::string& name,
               {"error", "Parameter value exceeds the bridge response limit"}};
     const auto bytes = size(item);
     return {std::move(item), bytes};
+}
+
+std::shared_ptr<const std::string> ParameterUpdatePayload(Json values) {
+    const Json update{{"op", "parameterValues"},
+                      {"parameters", std::move(values)}};
+    return std::make_shared<const std::string>(
+        update.dump(-1, ' ', false, Json::error_handler_t::replace));
 }
 
 bool AssignParameter(const Json& item, proto::Param* value) {
@@ -547,7 +564,8 @@ public:
     }
 
     Json Handle(ClientId client, const Json& request, std::string binary,
-                Clock::time_point deadline, std::string* binary_reply) override;
+                Clock::time_point deadline, std::string* binary_reply,
+                std::vector<ControlReply>* notices) override;
     Json FetchAsset(const Json& request,
                     std::string* binary_reply) const override;
     void PruneClients(const std::unordered_set<ClientId>& connected) override;
@@ -570,8 +588,11 @@ private:
         std::shared_ptr<const ProtobufSchema> response;
     };
 
+    using ServiceCatalog = std::map<std::string, ServiceEntry>;
+
     struct ClientState {
         std::set<uint32_t> announced_services;
+        uint64_t service_catalog_revision = 0;
         std::map<uint32_t, Publication> publications;
         std::map<std::string, std::shared_ptr<const Json>> watched;
     };
@@ -586,7 +607,10 @@ private:
     Json CallService(const Json& request, std::string binary,
                      Clock::time_point deadline, std::string* binary_reply);
     Json GetParameters(const Json& request, Clock::time_point deadline);
-    Json SetParameters(const Json& request, Clock::time_point deadline);
+    Json SetParameters(const Json& request, Clock::time_point deadline,
+                       std::vector<ControlReply>* notices);
+    void NotifyParameterWrite(const std::string& name, const proto::Param* value,
+                              std::vector<ControlReply>* notices);
     Json WatchParameters(ClientState& client, const Json& request,
                          bool subscribe, Clock::time_point deadline);
     std::shared_ptr<proto::Params> ReadParameters(const std::string& node,
@@ -606,7 +630,11 @@ private:
         restrict_parameter_rpc_;
     Fd root_;
     std::map<ClientId, ClientState> clients_;
-    std::map<std::string, ServiceEntry> service_catalog_;
+    ServiceCatalog service_catalog_;
+    // Only entries with a wire description are addressable by service ID.
+    std::map<uint32_t, ServiceCatalog::const_iterator> advertised_services_;
+    uint64_t service_catalog_revision_ = 1;
+    Clock::time_point next_service_list_refresh_{};
     uint32_t next_service_id_ = 1;
     std::string last_watch_node_;
 };
@@ -826,6 +854,12 @@ void AutolinkControl::RefreshServices() {
         ->service_manager()
         ->GetServers(&servers);
     std::set<std::string> seen;
+    const auto erase_service = [&](ServiceCatalog::iterator entry) {
+        if (advertised_services_.erase(entry->second.id)) {
+            ++service_catalog_revision_;
+        }
+        return service_catalog_.erase(entry);
+    };
     for (const auto& server : servers) {
         const auto& name = server.service_name();
         if (restrict_parameter_rpc_ &&
@@ -848,7 +882,7 @@ void AutolinkControl::RefreshServices() {
             if (SameServiceSchemas(source, old->second.source)) {
                 continue;
             }
-            service_catalog_.erase(old);
+            erase_service(old);
         }
         if (next_service_id_ == 0) {
             continue;
@@ -872,18 +906,30 @@ void AutolinkControl::RefreshServices() {
                 << name;
             description = nullptr;
         }
-        service_catalog_.emplace(
-            name, ServiceEntry{id, std::move(source), std::move(description),
-                               description_bytes, std::move(request),
-                               std::move(response)});
+        const auto entry = service_catalog_
+                               .emplace(name, ServiceEntry{
+                                   id, std::move(source), std::move(description),
+                                   description_bytes, std::move(request),
+                                   std::move(response)})
+                               .first;
+        if (!entry->second.description.is_null()) {
+            try {
+                advertised_services_.emplace(id, entry);
+            } catch (...) {
+                service_catalog_.erase(entry);
+                throw;
+            }
+            ++service_catalog_revision_;
+        }
     }
     for (auto it = service_catalog_.begin(); it != service_catalog_.end();) {
         if (!seen.count(it->first)) {
-            it = service_catalog_.erase(it);
+            it = erase_service(it);
         } else {
             ++it;
         }
     }
+    next_service_list_refresh_ = Clock::now() + kServiceListRefreshInterval;
 }
 
 Json AutolinkControl::ListServices(const Json& request) {
@@ -902,31 +948,28 @@ Json AutolinkControl::ListServices(const Json& request) {
     if (limit == 0) {
         return Error("Invalid service catalog limit");
     }
-    RefreshServices();
-    std::vector<const ServiceEntry*> ordered;
-    ordered.reserve(service_catalog_.size());
-    for (const auto& [_, service] : service_catalog_) {
-        if (service.id > after && !service.description.is_null()) {
-            ordered.push_back(&service);
-        }
+    // Consecutive pages can share a discovery scan. Calls still verify schemas.
+    if (Clock::now() >= next_service_list_refresh_) {
+        RefreshServices();
     }
-    std::sort(ordered.begin(), ordered.end(),
-              [](const auto* a, const auto* b) { return a->id < b->id; });
     auto output = Json::array();
     size_t bytes = 0;
-    for (const auto* service : ordered) {
+    auto next = advertised_services_.upper_bound(after);
+    uint32_t last = after;
+    for (; next != advertised_services_.end(); ++next) {
+        const auto& service = next->second->second;
         if (!output.empty() &&
             (output.size() == limit ||
-             bytes + service->description_bytes + 1 > kServicePageTarget)) {
+             bytes + service.description_bytes + 1 > kServicePageTarget)) {
             break;
         }
-        output.push_back(service->description);
-        bytes += service->description_bytes + 1;
+        output.push_back(service.description);
+        bytes += service.description_bytes + 1;
+        last = next->first;
     }
-    const auto count = output.size();
     Json reply{{"op", "serviceCatalog"}, {"services", std::move(output)}};
-    if (count < ordered.size()) {
-        reply["nextAfterServiceId"] = ordered[count - 1]->id;
+    if (next != advertised_services_.end()) {
+        reply["nextAfterServiceId"] = last;
     }
     return reply;
 }
@@ -942,15 +985,11 @@ Json AutolinkControl::CallService(const Json& request, std::string binary,
     if (is_binary) {
         service_id = request.at("serviceId").get<uint32_t>();
         call_id = request.at("callId").get<uint32_t>();
-        const auto entry =
-            std::find_if(service_catalog_.begin(), service_catalog_.end(),
-                         [service_id](const auto& service) {
-                             return service.second.id == service_id;
-                         });
-        if (entry == service_catalog_.end() ||
-            entry->second.description.is_null()) {
+        const auto indexed = advertised_services_.find(service_id);
+        if (indexed == advertised_services_.end()) {
             return Error("Service ID is no longer advertised");
         }
+        const auto entry = indexed->second;
         name = entry->first;
         advertised = &entry->second;
     } else {
@@ -1003,9 +1042,13 @@ Json AutolinkControl::CallService(const Json& request, std::string binary,
     }
     auto native_request = std::make_shared<RawMessage>();
     native_request->message = std::move(bytes);
+    bool timed_out = false;
     const auto response = Call<RawMessage, RawMessage>(
-        node_, name, std::move(native_request), deadline);
+        node_, name, std::move(native_request), deadline, &timed_out);
     if (!response || response->message.size() > kMaxPayloadBytes) {
+        if (!response && (timed_out || Clock::now() >= deadline)) {
+            failure["reason"] = "timedOut";
+        }
         failure["message"] =
             "Service timed out or returned an oversized response";
         return failure;
@@ -1032,7 +1075,7 @@ Json AutolinkControl::CallService(const Json& request, std::string binary,
         WriteUint32LE(header + 9, static_cast<uint32_t>(encoding.size()));
         binary_reply->append(encoding);
         binary_reply->append(encoding == "protobuf" ? response->message : json);
-        return {};
+        return {{"service", name}};
     }
     Json output{{"op", "serviceCallResponse"},
                 {"service", name},
@@ -1229,7 +1272,8 @@ Json AutolinkControl::GetParameters(const Json& request,
 }
 
 Json AutolinkControl::SetParameters(const Json& request,
-                                    Clock::time_point deadline) {
+                                    Clock::time_point deadline,
+                                    std::vector<ControlReply>* notices) {
     if (!writable_ || !parameters_.Enabled()) {
         return Error("Parameter writes are disabled");
     }
@@ -1259,6 +1303,7 @@ Json AutolinkControl::SetParameters(const Json& request,
             !node.empty()) {
             const auto local_name = name.substr(node.size() + 1);
             std::shared_ptr<proto::BoolResult> response;
+            std::shared_ptr<proto::Param> value;
             if (!item.contains("value") || item["value"].is_null()) {
                 auto remove = std::make_shared<proto::ParamName>();
                 remove->set_value(local_name);
@@ -1267,21 +1312,50 @@ Json AutolinkControl::SetParameters(const Json& request,
                     FixParameterServiceName(node, UNSET_PARAMETER_SERVICE_NAME),
                     std::move(remove), deadline);
             } else {
-                auto value = std::make_shared<proto::Param>();
+                value = std::make_shared<proto::Param>();
                 value->set_name(local_name);
                 if (AssignParameter(item, value.get())) {
                     response = Call<proto::Param, proto::BoolResult>(
                         node_,
                         FixParameterServiceName(node,
                                                 SET_PARAMETER_SERVICE_NAME),
-                        std::move(value), deadline);
+                        value, deadline);
                 }
             }
             ok = response && response->value();
+            if (ok) {
+                NotifyParameterWrite(name, value.get(), notices);
+            }
         }
         results.push_back({{"name", name}, {"ok", ok}});
     }
     return {{"op", "setParametersResult"}, {"results", results}};
+}
+
+void AutolinkControl::NotifyParameterWrite(
+    const std::string& name, const proto::Param* value,
+    std::vector<ControlReply>* notices) {
+    std::shared_ptr<const Json> updated;
+    std::shared_ptr<const std::string> payload;
+    for (auto& [id, client] : clients_) {
+        const auto watch = client.watched.find(name);
+        if (watch == client.watched.end()) {
+            continue;
+        }
+        if (!updated) {
+            auto item = value ? EncodeParameter(name, *value).item
+                              : Json{{"name", name}, {"value", nullptr}};
+            updated = std::make_shared<const Json>(std::move(item));
+        }
+        if (watch->second && *watch->second == *updated) {
+            continue;
+        }
+        if (!payload) {
+            payload = ParameterUpdatePayload(Json::array({*updated}));
+        }
+        notices->push_back({id, payload});
+        watch->second = updated;
+    }
 }
 
 Json AutolinkControl::WatchParameters(ClientState& client, const Json& request,
@@ -1350,7 +1424,8 @@ Json AutolinkControl::WatchParameters(ClientState& client, const Json& request,
 
 Json AutolinkControl::Handle(ClientId id, const Json& request,
                              std::string binary, Clock::time_point deadline,
-                             std::string* binary_reply) {
+                             std::string* binary_reply,
+                             std::vector<ControlReply>* notices) {
     auto& client = clients_[id];
     const auto& op = request.at("op").get_ref<const std::string&>();
     if (op == "advertise" || op == "unadvertise") {
@@ -1369,7 +1444,7 @@ Json AutolinkControl::Handle(ClientId id, const Json& request,
         return GetParameters(request, deadline);
     }
     if (op == "setParameters") {
-        return SetParameters(request, deadline);
+        return SetParameters(request, deadline, notices);
     }
     if (op == "subscribeParameterUpdates" ||
         op == "unsubscribeParameterUpdates") {
@@ -1395,12 +1470,6 @@ std::vector<ControlReply> AutolinkControl::Poll(
     std::vector<ControlReply> notices;
     if (services_.Enabled() && !connected.empty()) {
         RefreshServices();
-        std::set<uint32_t> active;
-        for (const auto& [_, service] : service_catalog_) {
-            if (!service.description.is_null()) {
-                active.insert(service.id);
-            }
-        }
         struct ServiceNotices {
             std::shared_ptr<const std::string> removed;
             std::shared_ptr<const std::string> added;
@@ -1409,16 +1478,17 @@ std::vector<ControlReply> AutolinkControl::Poll(
         };
         std::map<std::set<uint32_t>, ServiceNotices> payloads_by_catalog;
         for (const auto id : connected) {
-            auto& announced = clients_[id].announced_services;
-            if (announced == active) {
+            auto& client = clients_[id];
+            if (client.service_catalog_revision == service_catalog_revision_) {
                 continue;
             }
+            auto& announced = client.announced_services;
             const auto [entry, first] =
                 payloads_by_catalog.try_emplace(announced);
             auto& payloads = entry->second;
             if (first) {
                 for (const auto old : announced) {
-                    if (!active.count(old)) {
+                    if (!advertised_services_.count(old)) {
                         payloads.removed_ids.push_back(old);
                     }
                 }
@@ -1429,18 +1499,18 @@ std::vector<ControlReply> AutolinkControl::Poll(
                 }
                 auto added = Json::array();
                 size_t bytes = 0;
-                for (const auto& [_, service] : service_catalog_) {
-                    if (service.description.is_null() ||
-                        announced.count(service.id)) {
+                for (const auto& [service_id, entry] : advertised_services_) {
+                    if (announced.count(service_id)) {
                         continue;
                     }
+                    const auto& service = entry->second;
                     if (!added.empty() &&
                         bytes + service.description_bytes + 1 >
                             kServicePageTarget) {
                         break;
                     }
                     added.push_back(service.description);
-                    payloads.added_ids.push_back(service.id);
+                    payloads.added_ids.push_back(service_id);
                     bytes += service.description_bytes + 1;
                 }
                 if (!added.empty()) {
@@ -1459,6 +1529,9 @@ std::vector<ControlReply> AutolinkControl::Poll(
                 notices.push_back({id, payloads.added});
                 announced.insert(payloads.added_ids.begin(),
                                  payloads.added_ids.end());
+            }
+            if (announced.size() == advertised_services_.size()) {
+                client.service_catalog_revision = service_catalog_revision_;
             }
         }
     }
@@ -1491,27 +1564,39 @@ std::vector<ControlReply> AutolinkControl::Poll(
             }
         }
     }
-    std::string target;
-    std::shared_ptr<proto::Param> single;
-    std::shared_ptr<proto::Params> result;
+    struct ParameterBatch {
+        std::shared_ptr<proto::Param> single;
+        std::shared_ptr<proto::Params> list;
+    };
+    std::vector<ParameterBatch> batches;
+    std::set<std::string> refreshed;
     std::map<std::string, const proto::Param*> latest;
-    if (!watched_nodes.empty()) {
-        auto next = watched_nodes.upper_bound(last_watch_node_);
+    auto next = watched_nodes.upper_bound(last_watch_node_);
+    const auto budget_end = Clock::now() + kParameterPollBudget;
+    const auto max_nodes =
+        std::min(watched_nodes.size(), kParameterPollNodesPerRound);
+    for (size_t i = 0; i < max_nodes && Clock::now() < budget_end; ++i, ++next) {
         if (next == watched_nodes.end()) {
             next = watched_nodes.begin();
         }
-        target = next->first;
+        const auto& target = next->first;
         last_watch_node_ = target;
-        const auto deadline = Clock::now() + kParameterPollBudget;
+        const auto deadline =
+            max_nodes > 1
+                ? std::min(budget_end, Clock::now() + kParameterPollNodeBudget)
+                : budget_end;
+        auto& batch = batches.emplace_back();
         if (!next->second.empty()) {
-            single = ReadParameter(target, next->second, deadline);
+            batch.single = ReadParameter(target, next->second, deadline);
         }
-        if (single) {
-            if (!single->name().empty()) {
-                latest.emplace(next->second, single.get());
+        if (batch.single) {
+            refreshed.insert(target);
+            if (!batch.single->name().empty()) {
+                latest.emplace(next->second, batch.single.get());
             }
-        } else if ((result = ReadParameters(target, deadline))) {
-            for (const auto& param : result->param()) {
+        } else if ((batch.list = ReadParameters(target, deadline))) {
+            refreshed.insert(target);
+            for (const auto& param : batch.list->param()) {
                 auto name = target + "/" + param.name();
                 if (watched.count(name)) {
                     latest.emplace(std::move(name), &param);
@@ -1523,8 +1608,7 @@ std::vector<ControlReply> AutolinkControl::Poll(
         auto updates = Json::array();
         for (auto& [name, previous] : client.watched) {
             auto& current = watched.at(name);
-            if (!current.node.empty() &&
-                (current.node != target || (!single && !result))) {
+            if (!current.node.empty() && !refreshed.count(current.node)) {
                 continue;
             }
             if (!current.value) {
@@ -1544,11 +1628,7 @@ std::vector<ControlReply> AutolinkControl::Poll(
             previous = current.value;
         }
         if (!updates.empty()) {
-            auto update = Json{{"op", "parameterValues"},
-                               {"parameters", std::move(updates)}};
-            notices.push_back(
-                {id, std::make_shared<const std::string>(update.dump(
-                         -1, ' ', false, Json::error_handler_t::replace))});
+            notices.push_back({id, ParameterUpdatePayload(std::move(updates))});
         }
     }
     return notices;

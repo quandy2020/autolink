@@ -398,6 +398,15 @@ bool ProtobufSchema::EncodeJson(const std::string& json,
            message->SerializeToString(bytes);
 }
 
+std::unique_ptr<google::protobuf::Message> ProtobufSchema::Parse(
+    const std::string& bytes) const {
+    auto message = NewMessage();
+    if (!message->ParseFromString(bytes)) {
+        return nullptr;
+    }
+    return message;
+}
+
 bool ProtobufSchema::DecodeJson(const std::string& bytes, std::string* json,
                                 bool emit_defaults) const {
     auto message = NewMessage();

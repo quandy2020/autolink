@@ -25,6 +25,12 @@ using Json = nlohmann::json;
 
 constexpr size_t kControlBufferLimit = 32 * 1024 * 1024;
 constexpr size_t kCatalogPageTarget = 1024 * 1024;
+// A uint32 channel ID takes at most ten digits and a comma.
+constexpr size_t kRemovalIdsPerPage = (kCatalogPageTarget - 64) / 11;
+constexpr size_t kMaxRetainedSample = 1024 * 1024;
+constexpr size_t kRetainedBufferLimit = 16 * 1024 * 1024;
+constexpr size_t kServiceEventQueueTarget = 1024 * 1024;
+constexpr size_t kServiceEventIdentifierLimit = 256;
 constexpr unsigned kMaxControlBurst = 8;
 constexpr uint32_t kMaxSubscriptionIntervalMs = 60'000;
 constexpr size_t kMaxControlRequest = AUTOLINK_BRIDGE_WS_TEXT_LIMIT;
@@ -48,11 +54,34 @@ bool EqualToken(std::string_view supplied, std::string_view expected) {
     return differences == 0;
 }
 
-void AppendChannel(std::string& message, const std::string& channel) {
-    if (message.size() != sizeof(kAdvertisementPrefix) - 1) {
-        message.push_back(',');
+std::vector<std::shared_ptr<const std::string>> BuildCatalogPages(
+    const std::vector<std::shared_ptr<const std::string>>& channels) {
+    std::vector<std::shared_ptr<const std::string>> pages;
+    std::string page = kAdvertisementPrefix;
+    const auto has_channel = [&] {
+        return page.size() != sizeof(kAdvertisementPrefix) - 1;
+    };
+    const auto finish_page = [&] {
+        page += "]}";
+        pages.push_back(std::make_shared<const std::string>(std::move(page)));
+        page = kAdvertisementPrefix;
+    };
+    for (const auto& channel : channels) {
+        if (!channel) {
+            continue;
+        }
+        if (has_channel() && page.size() + channel->size() + 3 > kCatalogPageTarget) {
+            finish_page();
+        }
+        if (has_channel()) {
+            page.push_back(',');
+        }
+        page.append(*channel);
     }
-    message.append(channel);
+    if (has_channel()) {
+        finish_page();
+    }
+    return pages;
 }
 
 std::string CloseStatus(uint16_t code) {
@@ -186,14 +215,14 @@ Json GraphMessage(const ConnectionGraph& graph, uint64_t revision,
         {"snapshot", !delta},
         {"revision", revision},
         {"nodes", std::move(nodes)},
-        {"removedNodes", removed_nodes},
-        {"publishedTopics", publishers},
-        {"subscribedTopics", subscribers},
+        {"removedNodes", std::move(removed_nodes)},
+        {"publishedTopics", std::move(publishers)},
+        {"subscribedTopics", std::move(subscribers)},
         {"advertisedServices", EdgeList(graph.services, "providerIds",
                                         delta ? &previous.services : nullptr)},
         {"calledServices", std::move(callers)},
         {"removedTopics", removed_topics},
-        {"removedServices", removed_services}};
+        {"removedServices", std::move(removed_services)}};
     if (delta) {
         message["baseRevision"] = revision - 1;
     }
@@ -255,13 +284,22 @@ bool ReadId(const Json& value, uint32_t* id) {
 }
 }  // namespace
 
-const char* WebSocketServer::kSubprotocolList[] = {kSubprotocol, nullptr};
-
 WebSocketServer::WebSocketServer(BridgeOptions options,
                                  std::unique_ptr<ControlBackend> backend)
     : options_(std::move(options)), backend_(std::move(backend)) {
-    subprotocols_.nb_subprotocols = 1;
-    subprotocols_.subprotocols = kSubprotocolList;
+    if (options_.subprotocol == "foxglove") {
+        offered_subprotocols_[0] = kFoxgloveSubprotocol;
+    } else if (options_.subprotocol == "autolink") {
+        offered_subprotocols_[0] = kSubprotocol;
+    }
+    offered_subprotocols_[1] = nullptr;
+    subprotocols_.nb_subprotocols = offered_subprotocols_[0] == nullptr ? 0 : 1;
+    subprotocols_.subprotocols = offered_subprotocols_;
+}
+
+bool WebSocketServer::OffersSubprotocol(const char* name) const {
+    return name != nullptr && offered_subprotocols_[0] != nullptr &&
+           std::string_view(name) == offered_subprotocols_[0];
 }
 
 WebSocketServer::~WebSocketServer() {
@@ -272,7 +310,8 @@ bool WebSocketServer::Start() {
     if (running_) {
         return true;
     }
-    if (options_.send_buffer_limit < 1024 || options_.num_threads == 0 ||
+    if (subprotocols_.nb_subprotocols <= 0 ||
+        options_.send_buffer_limit < 1024 || options_.num_threads == 0 ||
         options_.num_threads > 64) {
         return false;
     }
@@ -361,7 +400,8 @@ bool WebSocketServer::Start() {
     }
     session_id_ = std::to_string(
         std::chrono::system_clock::now().time_since_epoch().count());
-    initial_frames_.reset();
+    session_start_ = std::chrono::steady_clock::now();
+    initial_catalog_.reset();
     const std::string bind_host =
         host.find(':') != std::string::npos && host.front() != '['
             ? "[" + host + "]"
@@ -426,6 +466,10 @@ void WebSocketServer::Stop() {
         asset_requests_.ready.notify_one();
         control_requests_.Clear();
         asset_requests_.Clear();
+        for (auto& [_, samples] : retained_topics_) {
+            samples = {};
+        }
+        retained_bytes_ = 0;
         for (auto& [_, client] : clients_) {
             if (!client->closing) {
                 client->close_payload = CloseStatus(1001);  // Going Away
@@ -544,8 +588,8 @@ void WebSocketServer::CancelRequests(RequestQueue& requests, ClientId client) {
     ready.erase(std::remove(ready.begin(), ready.end(), client), ready.end());
 }
 
-void WebSocketServer::BroadcastTextLocked(std::string text) {
-    auto payload = std::make_shared<const std::string>(std::move(text));
+void WebSocketServer::BroadcastTextLocked(
+    const std::shared_ptr<const std::string>& payload) {
     for (auto& [_, client] : clients_) {
         Enqueue(*client, {payload, std::nullopt, 0});
     }
@@ -568,9 +612,10 @@ std::vector<ChannelId> WebSocketServer::AddChannels(
     // Escaping large schemas must not hold up topic enqueueing or sending.
     constexpr size_t overhead =
         sizeof(kAdvertisementPrefix) - 1 + 2 + sizeof(Frame) + 13;
-    std::vector<std::string> serialized;
-    serialized.reserve(channels.size());
+    std::vector<std::shared_ptr<const std::string>> serialized(channels.size());
     std::vector<ChannelId> protobuf_alternatives;
+    std::vector<ChannelId> retained_ids;
+    std::vector<std::pair<ChannelId, ReaderQos>> native_channels;
     for (size_t index = 0; index < channels.size(); ++index) {
         auto channel = Channel{ids[index], std::move(channels[index])};
         auto description = ChannelToJson(channel).dump();
@@ -583,38 +628,50 @@ std::vector<ChannelId> WebSocketServer::AddChannels(
             LOG(WARNING) << "Bridge channel schema exceeds the frame budget: "
                          << channel.topic;
             ids[index] = 0;
-            description.clear();
-        } else if (!channel.protobuf_schema.empty()) {
-            protobuf_alternatives.push_back(channel.id);
-        }
-        serialized.push_back(std::move(description));
-    }
-
-    std::lock_guard<std::mutex> lock(mutex_);
-    initial_frames_.reset();
-    protobuf_alternatives_.insert(protobuf_alternatives.begin(),
-                                  protobuf_alternatives.end());
-    const bool broadcast = !clients_.empty();
-    std::string advertised = broadcast ? kAdvertisementPrefix : "";
-    for (size_t index = 0; index < ids.size(); ++index) {
-        if (ids[index] == 0) {
             continue;
         }
-        if (broadcast) {
-            if (advertised.size() != sizeof(kAdvertisementPrefix) - 1 &&
-                advertised.size() + serialized[index].size() + 3 >
-                    kCatalogPageTarget) {
-                advertised += "]}";
-                BroadcastTextLocked(std::move(advertised));
-                advertised = kAdvertisementPrefix;
-            }
-            AppendChannel(advertised, serialized[index]);
+        if (!channel.protobuf_schema.empty()) {
+            protobuf_alternatives.push_back(channel.id);
         }
-        channels_.emplace(ids[index], std::move(serialized[index]));
+        if (channel.retain_latest) {
+            retained_ids.push_back(channel.id);
+        }
+        if (channel.reader_qos) {
+            native_channels.emplace_back(channel.id, *channel.reader_qos);
+        }
+        serialized[index] =
+            std::make_shared<const std::string>(std::move(description));
     }
-    if (broadcast && advertised.size() != sizeof(kAdvertisementPrefix) - 1) {
-        advertised += "]}";
-        BroadcastTextLocked(std::move(advertised));
+    if (std::none_of(serialized.begin(), serialized.end(),
+                     [](const auto& description) { return bool(description); })) {
+        return ids;
+    }
+
+    std::unique_lock<std::mutex> lock(mutex_);
+    InitialFrames pages;
+    if (!clients_.empty()) {
+        lock.unlock();
+        pages = BuildCatalogPages(serialized);
+        lock.lock();
+    }
+    // A connection registered before this commit sees the old snapshot and
+    // receives the new pages through its control queue.
+    initial_catalog_.reset();
+    protobuf_alternatives_.insert(protobuf_alternatives.begin(),
+                                  protobuf_alternatives.end());
+    for (auto id : retained_ids) {
+        retained_topics_.try_emplace(id);
+    }
+    for (const auto& [id, qos] : native_channels) {
+        reader_status_.emplace(id, ReaderStatus{qos});
+    }
+    for (size_t index = 0; index < ids.size(); ++index) {
+        if (ids[index] != 0) {
+            channels_.emplace(ids[index], std::move(serialized[index]));
+        }
+    }
+    for (const auto& page : pages) {
+        BroadcastTextLocked(page);
     }
     return ids;
 }
@@ -624,12 +681,34 @@ void WebSocketServer::RemoveChannels(
     if (channel_ids.empty()) {
         return;
     }
-    std::lock_guard<std::mutex> lock(mutex_);
-    initial_frames_.reset();
+    std::unique_lock<std::mutex> lock(mutex_);
+    InitialFrames pages;
+    if (!clients_.empty()) {
+        lock.unlock();
+        for (size_t first = 0; first < channel_ids.size();) {
+            const auto count =
+                std::min(kRemovalIdsPerPage, channel_ids.size() - first);
+            const auto begin = channel_ids.begin() + first;
+            const std::vector<ChannelId> batch(begin, begin + count);
+            const Json notice{{"op", "unadvertise"}, {"channelIds", batch}};
+            pages.push_back(std::make_shared<const std::string>(notice.dump()));
+            first += count;
+        }
+        lock.lock();
+    }
+    initial_catalog_.reset();
     std::unordered_set<ClientInfo*> affected;
     for (auto id : channel_ids) {
         channels_.erase(id);
+        reader_status_.erase(id);
         protobuf_alternatives_.erase(id);
+        const auto retained = retained_topics_.find(id);
+        if (retained != retained_topics_.end()) {
+            for (auto& sample : retained->second) {
+                ReplaceRetainedSample(sample, {});
+            }
+            retained_topics_.erase(retained);
+        }
         const auto listeners = subscribers_.find(id);
         if (listeners == subscribers_.end()) {
             continue;
@@ -646,8 +725,18 @@ void WebSocketServer::RemoveChannels(
     for (auto* client : affected) {
         DropUnsubscribedFrames(*client);
     }
-    BroadcastTextLocked(
-        Json{{"op", "unadvertise"}, {"channelIds", channel_ids}}.dump());
+    for (const auto& page : pages) {
+        BroadcastTextLocked(page);
+    }
+}
+
+void WebSocketServer::UpdateReaderStatus(ChannelId id, ReaderQos qos,
+                                          ReaderState state) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (const auto reader = reader_status_.find(id);
+        reader != reader_status_.end()) {
+        reader->second = {qos, state};
+    }
 }
 
 void WebSocketServer::UpdateGraph(ConnectionGraph graph) {
@@ -760,6 +849,35 @@ void WebSocketServer::SendPendingGraphSnapshots() {
     }
 }
 
+void WebSocketServer::ReplaceRetainedSample(Frame& retained, Frame sample) {
+    if (retained.payload) {
+        DCHECK_LE(retained.Cost(), retained_bytes_);
+        retained_bytes_ -= retained.Cost();
+        retained = {};
+    }
+    if (sample.payload && sample.payload->size() <= kMaxRetainedSample &&
+        sample.Cost() <= kRetainedBufferLimit - retained_bytes_) {
+        retained_bytes_ += sample.Cost();
+        retained = std::move(sample);
+    }
+}
+
+bool WebSocketServer::EnqueueTopic(ClientInfo& client,
+                                   const Subscriber& subscriber,
+                                   const Frame& sample) {
+    if (subscriber.max_payload_bytes != 0 &&
+        sample.payload->size() > subscriber.max_payload_bytes) {
+        ++client.oversized_topic_frames;
+        return false;
+    }
+    Frame frame{sample.payload, subscriber.id, sample.timestamp_ns,
+                subscriber.latest_only ? FrameKind::LatestTopic
+                                       : FrameKind::Text};
+    frame.requires_controls_before = subscriber.requires_controls_before;
+    Enqueue(client, std::move(frame));
+    return true;
+}
+
 bool WebSocketServer::BroadcastMessage(
     ChannelId channel_id, uint64_t timestamp_ns,
     std::shared_ptr<const std::string> payload, bool protobuf_alternative) {
@@ -767,11 +885,26 @@ bool WebSocketServer::BroadcastMessage(
         return false;
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto listeners = subscribers_.find(channel_id);
-    if (listeners == subscribers_.end()) {
+    if (!running_) {
         return false;
     }
+    const Frame sample{payload, std::nullopt, timestamp_ns};
     bool json_ready = false;
+    if (const auto retained = retained_topics_.find(channel_id);
+        retained != retained_topics_.end()) {
+        if (!protobuf_alternative || protobuf_alternatives_.count(channel_id)) {
+            ReplaceRetainedSample(retained->second[protobuf_alternative], sample);
+        }
+        if (protobuf_alternative) {
+            // The next JSON representation belongs to this native sample.
+            ReplaceRetainedSample(retained->second[0], {});
+            json_ready = payload->size() <= kMaxRetainedSample;
+        }
+    }
+    const auto listeners = subscribers_.find(channel_id);
+    if (listeners == subscribers_.end()) {
+        return json_ready;
+    }
     std::optional<std::chrono::steady_clock::time_point> now;
     for (auto& [client, subscription] : listeners->second) {
         if (!protobuf_alternative && subscription.protobuf_alternative) {
@@ -790,19 +923,9 @@ bool WebSocketServer::BroadcastMessage(
             ++client->rate_limited_topic_frames;
             continue;
         }
-        if (subscription.max_payload_bytes != 0 &&
-            payload->size() > subscription.max_payload_bytes) {
-            ++client->oversized_topic_frames;
-            continue;
-        }
-        if (rate_limited) {
+        if (EnqueueTopic(*client, subscription, sample) && rate_limited) {
             subscription.next_delivery = *now + subscription.interval;
         }
-        Frame frame{payload, subscription.id, timestamp_ns,
-                    subscription.latest_only ? FrameKind::LatestTopic
-                                             : FrameKind::Text};
-        frame.requires_controls_before = subscription.requires_controls_before;
-        Enqueue(*client, std::move(frame));
     }
     // The JSON send rechecks demand when encoding goes ahead.
     if (protobuf_alternative && !json_ready) {
@@ -829,6 +952,7 @@ void WebSocketServer::BroadcastTime(uint64_t timestamp_ns) {
 WebSocketServer::Demand WebSocketServer::TakeDemand() {
     std::lock_guard<std::mutex> lock(mutex_);
     Demand demand;
+    demand.active_clients = active_clients_.size();
     demand.channels.reserve(subscribers_.size());
     for (const auto& [id, _] : subscribers_) {
         demand.channels.insert(id);
@@ -967,12 +1091,12 @@ void WebSocketServer::SendLoop(mg_connection* conn, ClientInfo& client) {
     }
 }
 
-std::shared_ptr<const WebSocketServer::InitialFrames>
-WebSocketServer::GetInitialFramesLocked() {
-    if (initial_frames_) {
-        return initial_frames_;
+std::shared_ptr<WebSocketServer::InitialCatalog>
+WebSocketServer::GetInitialCatalogLocked() {
+    if (initial_catalog_) {
+        return initial_catalog_;
     }
-    auto frames = std::make_shared<InitialFrames>();
+    auto catalog = std::make_shared<InitialCatalog>();
     auto capabilities = Json::array(
         {"diagnostics", "subscriptionRateLimit", "subscriptionLatestOnly",
          "subscriptionMaxPayload"});
@@ -992,6 +1116,12 @@ WebSocketServer::GetInitialFramesLocked() {
     if (options_.publish_time) {
         capabilities.push_back("time");
     }
+    if (options_.system_info) {
+        capabilities.push_back("systemInfo");
+    }
+    if (options_.client_count) {
+        capabilities.push_back("clientCount");
+    }
     if (backend_ && !options_.client_topic_whitelist.empty()) {
         capabilities.push_back("clientPublish");
         capabilities.push_back("clientPublishAck");
@@ -1004,6 +1134,7 @@ WebSocketServer::GetInitialFramesLocked() {
     }
     if (backend_ && !options_.call_service_whitelist.empty()) {
         capabilities.push_back("services");
+        capabilities.push_back("serviceCallEvents");
     }
     if (backend_ && !options_.parameter_whitelist.empty()) {
         if (options_.allow_parameter_read) {
@@ -1028,25 +1159,25 @@ WebSocketServer::GetInitialFramesLocked() {
                      {"supportedEncodings", std::move(encodings)},
                      {"metadata", Json::object()},
                      {"sessionId", session_id_}};
-    frames->push_back(std::make_shared<const std::string>(info.dump()));
-    std::string page = kAdvertisementPrefix;
-    const auto finish_page = [&] {
-        page += "]}";
-        frames->push_back(std::make_shared<const std::string>(std::move(page)));
-        page = kAdvertisementPrefix;
-    };
+    catalog->server_info = std::make_shared<const std::string>(info.dump());
+    catalog->channels.reserve(channels_.size());
     for (const auto& [_, channel] : channels_) {
-        if (page.size() != sizeof(kAdvertisementPrefix) - 1 &&
-            page.size() + channel.size() + 3 > kCatalogPageTarget) {
-            finish_page();
-        }
-        AppendChannel(page, channel);
+        catalog->channels.push_back(channel);
     }
-    if (page.size() != sizeof(kAdvertisementPrefix) - 1) {
-        finish_page();
-    }
-    initial_frames_ = std::move(frames);
-    return initial_frames_;
+    initial_catalog_ = std::move(catalog);
+    return initial_catalog_;
+}
+
+std::shared_ptr<const WebSocketServer::InitialFrames>
+WebSocketServer::InitialCatalog::GetFrames() {
+    std::call_once(build_frames, [this] {
+        auto result = std::make_shared<InitialFrames>(BuildCatalogPages(channels));
+        result->insert(result->begin(), server_info);
+        frames = std::move(result);
+        channels.clear();
+        server_info.reset();
+    });
+    return frames;
 }
 
 bool WebSocketServer::HasConnectionSlotLocked() const {
@@ -1055,7 +1186,7 @@ bool WebSocketServer::HasConnectionSlotLocked() const {
 }
 
 void WebSocketServer::OnReady(mg_connection* conn) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     if (!HasConnectionSlotLocked()) {
         autolink_bridge_reject_ready(conn);
         return;
@@ -1068,8 +1199,17 @@ void WebSocketServer::OnReady(mg_connection* conn) {
     auto& client = *entry->second;
     client.id = next_client_id_++;
     active_clients_.emplace(client.id, &client);
-    // Later catalog changes stay in the control queue, behind this snapshot.
-    client.initial_frames = GetInitialFramesLocked();
+    // Register under the same lock as catalog updates so later changes queue
+    // behind this snapshot, even while its pages are being assembled.
+    auto catalog = GetInitialCatalogLocked();
+    lock.unlock();
+    auto frames = catalog->GetFrames();
+    lock.lock();
+    if (!running_ || client.closing) {
+        autolink_bridge_reject_ready(conn);
+        return;
+    }
+    client.initial_frames = std::move(frames);
     client.sender = std::thread([this, conn, &client] {
         SendLoop(conn, client);
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1304,6 +1444,37 @@ bool WebSocketServer::OnMessage(mg_connection* conn, int opcode,
     const auto& op = operation->get_ref<const std::string&>();
     if (op == "subscribe" || op == "unsubscribe") {
         HandleSubscriptions(client, value, op == "subscribe");
+    } else if (op == "getChannelDiagnostics") {
+        ChannelId id;
+        const auto field = value.find("channelId");
+        Json reply;
+        if (field == value.end() || !ReadId(*field, &id) || !channels_.count(id)) {
+            reply = RequestError(value, "Unknown or invalid channel ID");
+        } else {
+            const auto listeners = subscribers_.find(id);
+            const auto reader = reader_status_.find(id);
+            reply = {{"op", "channelDiagnostics"},
+                     {"channelId", id},
+                     {"subscribers", listeners == subscribers_.end()
+                                         ? 0
+                                         : listeners->second.size()},
+                     {"reader", nullptr}};
+            if (reader != reader_status_.end()) {
+                const auto& [qos, state] = reader->second;
+                const char* status = state == ReaderState::Active ? "active"
+                                     : state == ReaderState::Failed ? "failed"
+                                                                    : "idle";
+                reply["reader"] = {
+                    {"state", status},
+                    {"depth", qos.depth},
+                    {"reliability", qos.best_effort ? "bestEffort" : "reliable"},
+                    {"durability",
+                     qos.transient_local ? "transientLocal" : "volatile"}};
+            }
+            CorrelateReply(value, &reply);
+        }
+        SendReplyLocked(client.id,
+                        std::make_shared<const std::string>(reply.dump()));
     } else if (op == "getDiagnostics") {
         Json reply{
             {"op", "diagnostics"},
@@ -1316,6 +1487,8 @@ bool WebSocketServer::OnMessage(mg_connection* conn, int opcode,
             {"topicFramesRateLimited", client.rate_limited_topic_frames},
             {"topicFramesOversized", client.oversized_topic_frames},
             {"jsonEncodesSkippedByRateLimit", client.skipped_json_encodes},
+            {"retainedTopics", retained_topics_.size()},
+            {"retainedTopicBytes", retained_bytes_},
             {"queuedDataBytes", client.queued_data_bytes},
             {"inFlightDataBytes", client.in_flight_data_bytes},
             {"queuedDataFrames",
@@ -1328,6 +1501,7 @@ bool WebSocketServer::OnMessage(mg_connection* conn, int opcode,
             {"graphFramesCoalesced", client.coalesced_graph_frames},
             {"controlRequestsRejected", client.rejected_requests},
             {"controlRequestsExpired", client.expired_requests},
+            {"serviceCallEventsDropped", client.dropped_service_call_events},
             {"pendingControlRequests", control_requests_.count},
             {"pendingControlBytes", control_requests_.bytes},
             {"pendingAssetRequests", asset_requests_.count},
@@ -1339,6 +1513,19 @@ bool WebSocketServer::OnMessage(mg_connection* conn, int opcode,
                op == "unsubscribeConnectionGraph") {
         HandleGraphSubscription(client, value,
                                 op == "subscribeConnectionGraph");
+    } else if (op == "subscribeServiceCallEvents" ||
+               op == "unsubscribeServiceCallEvents") {
+        Json reply;
+        if (!backend_ || options_.call_service_whitelist.empty()) {
+            reply = RequestError(value, "Service calls are disabled");
+        } else {
+            client.service_call_events = op == "subscribeServiceCallEvents";
+            reply = {{"op", "serviceCallEventsSubscription"},
+                     {"subscribed", client.service_call_events}};
+            CorrelateReply(value, &reply);
+        }
+        SendReplyLocked(client.id,
+                        std::make_shared<const std::string>(reply.dump()));
     } else if (backend_) {
         QueueRequest(client, std::move(value), {}, data_len);
     } else {
@@ -1510,6 +1697,7 @@ void WebSocketServer::HandleSubscriptions(ClientInfo& client,
     const bool correlated = request.contains("id");
     const char* first_error = nullptr;
     bool removed = false;
+    std::vector<ChannelId> replay;
     for (const auto& entry : *entries) {
         SubscriptionId id;
         ChannelId channel;
@@ -1564,7 +1752,12 @@ void WebSocketServer::HandleSubscriptions(ClientInfo& client,
                     options.requires_controls_before =
                         client.next_frame_sequence + 1;
                 }
+                const bool replay_retained = retained_topics_.count(channel) &&
+                                             !client.subscription_channels.count(id);
                 error = AddSubscription(client, channel, id, options);
+                if (replay_retained && !error) {
+                    replay.push_back(channel);
+                }
             }
         } else if (const auto existing = client.subscription_channels.find(id);
                    existing != client.subscription_channels.end()) {
@@ -1603,6 +1796,19 @@ void WebSocketServer::HandleSubscriptions(ClientInfo& client,
         Enqueue(client, {std::make_shared<const std::string>(error.dump()),
                          std::nullopt, 0});
     }
+    for (auto channel : replay) {
+        if (client.closing) {
+            break;
+        }
+        auto& subscriber = subscribers_.at(channel).at(&client);
+        const auto& sample =
+            retained_topics_.at(channel)[subscriber.protobuf_alternative];
+        if (sample.payload && EnqueueTopic(client, subscriber, sample) &&
+            subscriber.interval.count() != 0) {
+            subscriber.next_delivery =
+                std::chrono::steady_clock::now() + subscriber.interval;
+        }
+    }
 }
 
 void WebSocketServer::QueueRequest(ClientInfo& client, nlohmann::json message,
@@ -1610,6 +1816,7 @@ void WebSocketServer::QueueRequest(ClientInfo& client, nlohmann::json message,
     if (!running_) {
         return;
     }
+    const auto queued = std::chrono::steady_clock::now();
     uint32_t queue_ms = kMaxRequestQueueMs;
     if (message["op"] == "publish") {
         const auto limit = message.find("maxQueueMs");
@@ -1632,6 +1839,8 @@ void WebSocketServer::QueueRequest(ClientInfo& client, nlohmann::json message,
         requests.count >= total || cost > kRequestBufferLimit - requests.bytes) {
         ++client.rejected_requests;
         EnqueueRequestError(client, message, "Bridge request queue is full");
+        EnqueueServiceCallEvent(client, message, "queueRejected", queued,
+                                std::nullopt, queued);
         return;
     }
     auto& queue = requests.by_client[client.id];
@@ -1639,8 +1848,8 @@ void WebSocketServer::QueueRequest(ClientInfo& client, nlohmann::json message,
         requests.ready_clients.push_back(client.id);
     }
     queue.push_back(
-        {std::move(message), std::move(binary), cost,
-         std::chrono::steady_clock::now() + std::chrono::milliseconds(queue_ms)});
+        {std::move(message), std::move(binary), cost, queued,
+         queued + std::chrono::milliseconds(queue_ms)});
     ++requests.count;
     requests.bytes += cost;
     requests.ready.notify_one();
@@ -1669,6 +1878,55 @@ void WebSocketServer::SendReplyLocked(
                 {std::move(message), std::nullopt, 0,
                  binary ? FrameKind::BinaryControl : FrameKind::Text});
     }
+}
+
+void WebSocketServer::EnqueueServiceCallEvent(
+    ClientInfo& client, const Json& request, const char* outcome,
+    std::chrono::steady_clock::time_point queued,
+    std::optional<std::chrono::steady_clock::time_point> started,
+    std::chrono::steady_clock::time_point finished, const Json* response) {
+    if (!client.service_call_events || client.closing ||
+        request.at("op") != "callService") {
+        return;
+    }
+    const auto milliseconds = [](auto elapsed) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(elapsed)
+            .count();
+    };
+    Json event{{"op", "serviceCallEvent"},
+               {"outcome", outcome},
+               {"queuedAtMs", milliseconds(queued - session_start_)},
+               {"finishedAtMs", milliseconds(finished - session_start_)},
+               {"queueMs", milliseconds(started.value_or(finished) - queued)}};
+    if (started) {
+        event["startedAtMs"] = milliseconds(*started - session_start_);
+        event["executionMs"] = milliseconds(finished - *started);
+    }
+    const auto copy_identifier = [&](const Json& source, const char* key) {
+        const auto value = source.find(key);
+        const auto* identifier = value == source.end()
+                                     ? nullptr
+                                     : value->get_ptr<const std::string*>();
+        if (value != source.end() &&
+            (value->is_number() ||
+             (identifier && identifier->size() <= kServiceEventIdentifierLimit))) {
+            event[key] = *value;
+        }
+    };
+    for (const auto* key : {"id", "serviceId", "callId", "service"}) {
+        copy_identifier(request, key);
+    }
+    if (response) {
+        copy_identifier(*response, "service");
+    }
+    Frame frame{std::make_shared<const std::string>(
+                    event.dump(-1, ' ', false, Json::error_handler_t::replace)),
+                std::nullopt};
+    if (client.queued_control_bytes + frame.Cost() > kServiceEventQueueTarget) {
+        ++client.dropped_service_call_events;
+        return;
+    }
+    Enqueue(client, std::move(frame));
 }
 
 void WebSocketServer::RequestLoop(RequestQueue& requests, bool poll_control) {
@@ -1739,22 +1997,29 @@ void WebSocketServer::RequestLoop(RequestQueue& requests, bool poll_control) {
         if (client == active_clients_.end()) {
             continue;
         }
-        if (Clock::now() >= request.expires) {
-            ++client->second->expired_requests;
-            EnqueueRequestError(*client->second, request.message,
+        const auto started = Clock::now();
+        if (started >= request.expires) {
+            auto& expired_client = *client->second;
+            ++expired_client.expired_requests;
+            EnqueueRequestError(expired_client, request.message,
                                 "Bridge request expired before execution");
+            EnqueueServiceCallEvent(expired_client, request.message,
+                                    "queueExpired", request.queued,
+                                    std::nullopt, started);
             continue;
         }
         lock.unlock();
         Json response;
         std::string binary_reply;
+        std::vector<ControlReply> notices;
         try {
             if (request.message["op"] == "fetchAsset") {
                 response = backend_->FetchAsset(request.message, &binary_reply);
             } else {
                 response = backend_->Handle(client_id, request.message,
                                             std::move(request.binary),
-                                            request.expires, &binary_reply);
+                                            request.expires, &binary_reply,
+                                            &notices);
             }
         } catch (const std::exception& error) {
             LOG_EVERY_N(WARNING, 100)
@@ -1769,17 +2034,44 @@ void WebSocketServer::RequestLoop(RequestQueue& requests, bool poll_control) {
                             {"message", "Invalid or failed request"}};
             }
         }
-        if (!binary_reply.empty()) {
-            auto payload =
-                std::make_shared<const std::string>(std::move(binary_reply));
-            lock.lock();
-            SendReplyLocked(client_id, std::move(payload), true);
+        const auto finished = Clock::now();
+        const bool has_binary_reply = !binary_reply.empty();
+        const bool service_call = request.message["op"] == "callService";
+        const char* outcome = "failed";
+        if (service_call) {
+            if (has_binary_reply ||
+                (response.is_object() &&
+                 response.value("op", "") == "serviceCallResponse")) {
+                outcome = "succeeded";
+            } else if (response.is_object() &&
+                       response.value("reason", "") == "timedOut") {
+                outcome = "timedOut";
+            }
+        }
+        std::shared_ptr<const std::string> payload;
+        if (has_binary_reply) {
+            payload = std::make_shared<const std::string>(std::move(binary_reply));
         } else if (!response.is_null()) {
             CorrelateReply(request.message, &response);
-            auto payload = std::make_shared<const std::string>(
+            payload = std::make_shared<const std::string>(
                 response.dump(-1, ' ', false, Json::error_handler_t::replace));
+        }
+        if (payload || service_call || !notices.empty()) {
             lock.lock();
-            SendReplyLocked(client_id, std::move(payload));
+            if (payload) {
+                SendReplyLocked(client_id, std::move(payload), has_binary_reply);
+            }
+            for (auto& notice : notices) {
+                SendReplyLocked(notice.client, std::move(notice.payload));
+            }
+            if (service_call) {
+                const auto caller = active_clients_.find(client_id);
+                if (caller != active_clients_.end()) {
+                    EnqueueServiceCallEvent(*caller->second, request.message,
+                                            outcome, request.queued, started,
+                                            finished, &response);
+                }
+            }
         }
     }
 }
@@ -1788,13 +2080,13 @@ bool WebSocketServer::AcceptConnection(const mg_connection* conn) const {
     const auto* request = mg_get_request_info(conn);
     if (!running_ || !request || !request->local_uri ||
         std::string_view(request->local_uri) != "/" ||
-        !request->acceptedWebSocketSubprotocol ||
-        std::string_view(request->acceptedWebSocketSubprotocol) !=
-            kSubprotocol) {
+        !OffersSubprotocol(request->acceptedWebSocketSubprotocol)) {
         return false;
     }
     const auto* origin = mg_get_header(conn, "Origin");
-    if (origin) {
+    // Foxglove Studio desktop (Electron) sends Origin: file://. That is not a
+    // browser site, so it is not subject to the HTTP(S) allowlist.
+    if (origin && std::string_view(origin) != "file://") {
         if (std::find(options_.allowed_origins.begin(),
                       options_.allowed_origins.end(),
                       origin) == options_.allowed_origins.end()) {

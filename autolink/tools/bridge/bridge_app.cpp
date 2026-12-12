@@ -4,20 +4,25 @@
 
 #include "autolink/tools/bridge/bridge_app.hpp"
 
+#include <sys/resource.h>
 #include <unistd.h>
 #include <algorithm>
 #include <cstdlib>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <set>
+#include <sstream>
+#include <thread>
 
 #include "glog/logging.h"
+#include <nlohmann/json.hpp>
 
 #include "autolink/common/types.hpp"
 #include "autolink/message/protobuf_factory.hpp"
 #include "autolink/message/raw_message.hpp"
 #include "autolink/service_discovery/topology_manager.hpp"
-#include "autolink/time/time.hpp"
+#include "autolink/time/clock.hpp"
 #include "autolink/tools/bridge/autolink_control.hpp"
 #include "autolink/tools/bridge/base64.hpp"
 #include "autolink/tools/bridge/protobuf_schema.hpp"
@@ -64,6 +69,88 @@ bool VisibleTopic(const std::vector<std::regex>& whitelist,
 
 constexpr char kRawMessageType[] = "autolink.message.RawMessage";
 constexpr auto kBridgeWakeInterval = std::chrono::milliseconds(200);
+constexpr uint32_t kMaxReaderQosDepth = 25;
+constexpr auto kReaderRetryInterval = std::chrono::seconds(1);
+constexpr auto kMetricsInterval = std::chrono::seconds(1);
+constexpr char kSystemInfoTopic[] = "/autolink/bridge/sysinfo";
+constexpr char kClientCountTopic[] = "/autolink/bridge/client_count";
+constexpr char kSystemInfoSchema[] = R"({
+  "$schema":"https://json-schema.org/draft/2020-12/schema",
+  "type":"object",
+  "properties":{
+    "logicalCpus":{"type":"integer"},
+    "loadAverage1m":{"type":"number"},
+    "processUserCpuUs":{"type":"integer"},
+    "processSystemCpuUs":{"type":"integer"},
+    "processPeakRssBytes":{"type":"integer"},
+    "processRssBytes":{"type":"integer"},
+    "hostMemoryTotalBytes":{"type":"integer"},
+    "hostMemoryAvailableBytes":{"type":"integer"},
+    "hostCpuTotalTicks":{"type":"integer"},
+    "hostCpuBusyTicks":{"type":"integer"}
+  }
+})";
+constexpr char kClientCountSchema[] = R"({
+  "$schema":"https://json-schema.org/draft/2020-12/schema",
+  "type":"object","properties":{"count":{"type":"integer","minimum":0}},
+  "required":["count"]
+})";
+
+nlohmann::json ReadSystemInfo() {
+    auto info = nlohmann::json::object();
+    if (const auto cpus = std::thread::hardware_concurrency()) {
+        info["logicalCpus"] = cpus;
+    }
+    double load;
+    if (getloadavg(&load, 1) == 1) {
+        info["loadAverage1m"] = load;
+    }
+    struct rusage usage {};
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+        const auto cpu_micros = [](const timeval& time) {
+            return static_cast<uint64_t>(time.tv_sec) * 1'000'000 +
+                   static_cast<uint64_t>(time.tv_usec);
+        };
+        info["processUserCpuUs"] = cpu_micros(usage.ru_utime);
+        info["processSystemCpuUs"] = cpu_micros(usage.ru_stime);
+#if defined(__APPLE__)
+        info["processPeakRssBytes"] = usage.ru_maxrss;
+#elif defined(__linux__)
+        info["processPeakRssBytes"] = static_cast<uint64_t>(usage.ru_maxrss) * 1024;
+#endif
+    }
+#if defined(__linux__)
+    std::ifstream statm("/proc/self/statm");
+    uint64_t total_pages, resident_pages;
+    const auto page_size = sysconf(_SC_PAGESIZE);
+    if (page_size > 0 && (statm >> total_pages >> resident_pages)) {
+        info["processRssBytes"] = resident_pages * static_cast<uint64_t>(page_size);
+    }
+    std::ifstream memory("/proc/meminfo");
+    for (std::string line; std::getline(memory, line);) {
+        std::istringstream entry(line);
+        std::string key, unit;
+        uint64_t kilobytes;
+        if ((entry >> key >> kilobytes >> unit) && unit == "kB") {
+            if (key == "MemTotal:") {
+                info["hostMemoryTotalBytes"] = kilobytes * 1024;
+            } else if (key == "MemAvailable:") {
+                info["hostMemoryAvailableBytes"] = kilobytes * 1024;
+            }
+        }
+    }
+    std::ifstream cpu("/proc/stat");
+    std::string label;
+    uint64_t user, nice, system, idle, iowait, irq, softirq, steal;
+    if ((cpu >> label >> user >> nice >> system >> idle >> iowait >> irq >>
+         softirq >> steal) && label == "cpu") {
+        const auto busy = user + nice + system + irq + softirq + steal;
+        info["hostCpuBusyTicks"] = busy;
+        info["hostCpuTotalTicks"] = busy + idle + iowait;
+    }
+#endif
+    return info;
+}
 
 bool ApplyCapabilitySelection(bridge::BridgeOptions& options) {
     if (options.capabilities.empty()) {
@@ -78,6 +165,8 @@ bool ApplyCapabilitySelection(bridge::BridgeOptions& options) {
                                              "assets",
                                              "time",
                                              "diagnostics",
+                                             "systemInfo",
+                                             "clientCount",
                                              "rawTopics",
                                              "clientPublishRaw"};
     for (const auto& capability : options.capabilities) {
@@ -103,6 +192,8 @@ bool ApplyCapabilitySelection(bridge::BridgeOptions& options) {
     }
     options.connection_graph &= selected("connectionGraph");
     options.publish_time &= selected("time");
+    options.system_info = selected("systemInfo");
+    options.client_count = selected("clientCount");
     options.allow_raw_topics &= selected("rawTopics");
     options.allow_raw_publish &= selected("clientPublishRaw");
     options.allow_parameter_read &= selected("parameters");
@@ -134,6 +225,9 @@ bool BridgeApp::Start() {
     service_whitelist_.clear();
     next_discovery_ = {};
     next_clock_ = {};
+    next_metrics_ = {};
+    system_info_channel_ = 0;
+    client_count_channel_ = 0;
     demand_revision_ = 0;
     graph_requested_ = false;
     try {
@@ -147,6 +241,8 @@ bool BridgeApp::Start() {
         LOG(ERROR) << "Invalid bridge whitelist: " << error.what();
         return false;
     }
+    options_.system_info &= Matches(topic_whitelist_, kSystemInfoTopic);
+    options_.client_count &= Matches(topic_whitelist_, kClientCountTopic);
     pending_queue_size_ = PendingQueueSizeFromEnv();
     node_ = CreateNode("autolink_bridge_" + std::to_string(getpid()));
     if (!node_) {
@@ -156,6 +252,7 @@ bool BridgeApp::Start() {
         auto control = bridge::CreateAutolinkControl(options_, node_);
         server_ = std::make_shared<bridge::WebSocketServer>(options_,
                                                             std::move(control));
+        AddMetricsChannels();
     } catch (const std::exception& error) {
         LOG(ERROR) << "Cannot configure bridge controls: " << error.what();
         Stop();
@@ -201,6 +298,48 @@ bool BridgeApp::Start() {
     return true;
 }
 
+void BridgeApp::AddMetricsChannels() {
+    if (options_.system_info) {
+        system_info_channel_ = server_->AddChannels(
+            {{kSystemInfoTopic, "json", "autolink.bridge.SystemInfo",
+              kSystemInfoSchema, "jsonschema", {}}}).front();
+    }
+    if (options_.client_count) {
+        client_count_channel_ = server_->AddChannels(
+            {{kClientCountTopic, "json", "autolink.bridge.ClientCount",
+              kClientCountSchema, "jsonschema", {}}}).front();
+    }
+}
+
+void BridgeApp::PublishMetrics(const bridge::WebSocketServer::Demand& demand,
+                               std::chrono::steady_clock::time_point now) {
+    const bool system_info =
+        system_info_channel_ != 0 && demand.channels.count(system_info_channel_);
+    const bool client_count =
+        client_count_channel_ != 0 && demand.channels.count(client_count_channel_);
+    if (!system_info && !client_count) {
+        next_metrics_ = {};
+        return;
+    }
+    if (now < next_metrics_) {
+        return;
+    }
+    next_metrics_ = now + kMetricsInterval;
+    const auto timestamp =
+        (options_.publish_time ? Clock::Now() : Time::Now()).ToNanosecond();
+    if (system_info) {
+        server_->BroadcastMessage(
+            system_info_channel_, timestamp,
+            std::make_shared<const std::string>(ReadSystemInfo().dump()));
+    }
+    if (client_count) {
+        const nlohmann::json count{{"count", demand.active_clients}};
+        server_->BroadcastMessage(
+            client_count_channel_, timestamp,
+            std::make_shared<const std::string>(count.dump()));
+    }
+}
+
 void BridgeApp::Stop() {
     for (auto& listener : topology_listeners_) {
         listener.Disconnect();
@@ -220,28 +359,59 @@ void BridgeApp::Stop() {
 void BridgeApp::RemoveReader(const std::string& topic, ChannelEntry& entry) {
     if (entry.reading) {
         node_->DeleteReader(topic);
-        entry.reading = false;
     }
+    if (entry.reading ||
+        entry.retry_reader_at != std::chrono::steady_clock::time_point{}) {
+        server_->UpdateReaderStatus(entry.id, entry.reader_qos,
+                                    bridge::WebSocketServer::ReaderState::Idle);
+    }
+    entry.reading = false;
+    entry.retry_reader_at = {};
 }
 
 void BridgeApp::CreateReader(const std::string& topic, ChannelEntry& entry) {
     ReaderConfig config;
     config.channel_name = topic;
     config.pending_queue_size = pending_queue_size_;
+    config.qos_profile.set_depth(entry.reader_qos.depth);
+    if (entry.reader_qos.best_effort) {
+        config.qos_profile.set_reliability(
+            proto::QosReliabilityPolicy::RELIABILITY_BEST_EFFORT);
+    }
+    if (entry.reader_qos.transient_local) {
+        config.qos_profile.set_durability(
+            proto::QosDurabilityPolicy::DURABILITY_TRANSIENT_LOCAL);
+    }
     std::weak_ptr<bridge::WebSocketServer> weak_server = server_;
     entry.reading =
         node_->CreateReader<message::RawMessage>(
             config,
             [weak_server, id = entry.id, type = entry.message_type,
-             codec = entry.json_codec, publish_time = options_.publish_time](
+             codec = entry.json_codec, publish_time = options_.publish_time,
+             foxglove = entry.foxglove, foxglove_source = entry.foxglove_source](
                 const std::shared_ptr<const message::RawMessage>& message) {
                 auto server = weak_server.lock();
                 if (!server || !message) {
                     return;
                 }
                 auto timestamp = message->timestamp;
-                if (publish_time || timestamp == 0) {
+                if (publish_time) {
+                    timestamp = Clock::Now().ToNanosecond();
+                } else if (timestamp == 0) {
                     timestamp = Time::Now().ToNanosecond();
+                }
+                if (foxglove != bridge::FoxgloveKind::kNone && foxglove_source) {
+                    auto decoded = foxglove_source->Parse(message->message);
+                    auto payload = std::make_shared<std::string>();
+                    if (!decoded ||
+                        !bridge::EncodeFoxglove(foxglove, *decoded, payload.get())) {
+                        LOG_EVERY_N(WARNING, 100)
+                            << "Bridge foxglove encode failed for " << type;
+                        return;
+                    }
+                    server->BroadcastMessage(id, timestamp, std::move(payload),
+                                             false);
+                    return;
                 }
                 // Keep the original buffer alive across asynchronous sends.
                 const bool json_ready = server->BroadcastMessage(
@@ -259,6 +429,17 @@ void BridgeApp::CreateReader(const std::string& topic, ChannelEntry& entry) {
                         << "Bridge JSON encode failed for " << type;
                 }
             }) != nullptr;
+    server_->UpdateReaderStatus(
+        entry.id, entry.reader_qos,
+        entry.reading ? bridge::WebSocketServer::ReaderState::Active
+                      : bridge::WebSocketServer::ReaderState::Failed);
+    if (!entry.reading) {
+        entry.retry_reader_at =
+            std::chrono::steady_clock::now() + kReaderRetryInterval;
+        LOG_EVERY_N(WARNING, 100)
+            << "Cannot create bridge reader for " << topic
+            << " (" << entry.message_type << ")";
+    }
 }
 
 void BridgeApp::Refresh() {
@@ -276,12 +457,14 @@ void BridgeApp::Refresh() {
     graph_requested_ = graph;
 
     if (options_.publish_time && now >= next_clock_) {
-        server_->BroadcastTime(Time::Now().ToNanosecond());
+        server_->BroadcastTime(Clock::Now().ToNanosecond());
         next_clock_ = now + kBridgeWakeInterval;
     }
+    PublishMetrics(demand, now);
     for (auto& [topic, entry] : channels_) {
-        if (demand.channels.count(entry.id)) {
-            if (!entry.reading) {
+        if (entry.id != 0 &&
+            (!entry.retained_writers.empty() || demand.channels.count(entry.id))) {
+            if (!entry.reading && now >= entry.retry_reader_at) {
                 CreateReader(topic, entry);
             }
         } else {
@@ -310,13 +493,37 @@ void BridgeApp::RefreshTopology(bool graph_requested) {
     // Select one schema per topic. Hide ambiguous types instead of decoding
     // the same topic with an arbitrary publisher's schema.
     std::map<std::string, const proto::RoleAttributes*> candidates;
+    struct TopicQos {
+        bridge::ReaderQos reader;
+        WriterSet transient_writers;
+        bool all_transient = true;
+    };
+    std::map<std::string, TopicQos> topic_qos;
+    const auto depth_limit = std::min(pending_queue_size_, kMaxReaderQosDepth);
     for (const auto& writer : writers) {
         const auto& topic = writer.channel_name();
+        if ((system_info_channel_ && topic == kSystemInfoTopic) ||
+            (client_count_channel_ && topic == kClientCountTopic)) {
+            continue;
+        }
         if (!VisibleTopic(topic_whitelist_, topic)) {
             continue;
         }
         if (graph_requested && !writer.node_name().empty()) {
             graph.publishers[topic].insert(writer.node_name());
+        }
+        auto& qos = topic_qos[topic];
+        const auto& offered = writer.qos_profile();
+        qos.reader.depth =
+            std::max(qos.reader.depth, std::min(depth_limit, offered.depth()));
+        qos.reader.best_effort |= offered.reliability() ==
+            proto::QosReliabilityPolicy::RELIABILITY_BEST_EFFORT;
+        if (offered.durability() ==
+            proto::QosDurabilityPolicy::DURABILITY_TRANSIENT_LOCAL) {
+            qos.transient_writers.emplace(writer.host_name(), writer.process_id(),
+                                          writer.id());
+        } else {
+            qos.all_transient = false;
         }
         const bool raw = writer.message_type() == kRawMessageType;
         if (writer.message_type().empty() ||
@@ -337,19 +544,35 @@ void BridgeApp::RefreshTopology(bool graph_requested) {
             }
         }
     }
+    for (auto& [_, qos] : topic_qos) {
+        qos.reader.transient_local = qos.all_transient;
+        if (!qos.all_transient) {
+            qos.transient_writers.clear();
+        }
+    }
 
     std::vector<bridge::ChannelId> removed;
     for (auto it = channels_.begin(); it != channels_.end();) {
         const auto writer = candidates.find(it->first);
         if (writer == candidates.end() || !writer->second ||
             writer->second->message_type() != it->second.message_type ||
-            writer->second->proto_desc() != it->second.proto_desc) {
+            writer->second->proto_desc() != it->second.proto_desc ||
+            topic_qos.at(it->first).transient_writers !=
+                it->second.retained_writers) {
             RemoveReader(it->first, it->second);
             if (it->second.id != 0) {
                 removed.push_back(it->second.id);
             }
             it = channels_.erase(it);
         } else {
+            auto& entry = it->second;
+            const auto& qos = topic_qos.at(it->first).reader;
+            if (entry.reader_qos != qos) {
+                RemoveReader(it->first, entry);
+                entry.reader_qos = qos;
+                server_->UpdateReaderStatus(
+                    entry.id, qos, bridge::WebSocketServer::ReaderState::Idle);
+            }
             ++it;
         }
     }
@@ -366,6 +589,9 @@ void BridgeApp::RefreshTopology(bool graph_requested) {
         channel.topic = topic;
         channel.encoding = type == kRawMessageType ? "raw" : options_.encoding;
         channel.schema_name = type;
+        const auto& qos = topic_qos.at(topic);
+        channel.retain_latest = qos.reader.transient_local;
+        channel.reader_qos = qos.reader;
         std::shared_ptr<const bridge::ProtobufSchema> codec;
         if (channel.encoding == "protobuf") {
             std::string desc = writer->proto_desc();
@@ -389,9 +615,40 @@ void BridgeApp::RefreshTopology(bool graph_requested) {
             channel.protobuf_schema =
                 bridge::Base64Encode(codec->DescriptorSet());
         }
+        std::shared_ptr<const bridge::ProtobufSchema> foxglove_source;
+        auto foxglove = bridge::FoxgloveKind::kNone;
+        if (options_.subprotocol == "foxglove" && type != kRawMessageType) {
+            foxglove = bridge::MatchFoxglove(type);
+        }
+        if (foxglove != bridge::FoxgloveKind::kNone) {
+            std::string desc = writer->proto_desc();
+            if (desc.empty()) {
+                message::ProtobufFactory::Instance()->GetDescriptorString(
+                    type, &desc);
+            }
+            foxglove_source = bridge::ProtobufSchema::Create(type, desc);
+            const auto* descriptor = bridge::FoxgloveDescriptor(foxglove);
+            if (!foxglove_source || !descriptor) {
+                continue;
+            }
+            channel.encoding = "protobuf";
+            channel.schema_name = descriptor->full_name();
+            channel.schema = bridge::FoxgloveSchemaBase64(foxglove);
+            channel.schema_encoding = "protobuf";
+            channel.protobuf_schema.clear();
+            codec.reset();
+        }
         announcements.push_back(std::move(channel));
-        entries.emplace_back(topic, ChannelEntry{0, type, writer->proto_desc(),
-                                                 std::move(codec)});
+        ChannelEntry made;
+        made.id = 0;
+        made.message_type = type;
+        made.proto_desc = writer->proto_desc();
+        made.json_codec = std::move(codec);
+        made.retained_writers = qos.transient_writers;
+        made.reader_qos = qos.reader;
+        made.foxglove_source = std::move(foxglove_source);
+        made.foxglove = foxglove;
+        entries.emplace_back(topic, std::move(made));
     }
     // The returned IDs follow the announcement order.
     const auto ids = server_->AddChannels(std::move(announcements));
@@ -405,6 +662,10 @@ void BridgeApp::RefreshTopology(bool graph_requested) {
         std::vector<proto::RoleAttributes> readers;
         channel_manager->GetReaders(&readers);
         for (const auto& reader : readers) {
+            if ((system_info_channel_ && reader.channel_name() == kSystemInfoTopic) ||
+                (client_count_channel_ && reader.channel_name() == kClientCountTopic)) {
+                continue;
+            }
             if (reader.node_name() != node_->Name() &&
                 !reader.node_name().empty() &&
                 VisibleTopic(topic_whitelist_, reader.channel_name())) {

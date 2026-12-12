@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -17,6 +18,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "autolink/tools/bridge/bridge_protocol.hpp"
 #include "autolink/tools/bridge/control_backend.hpp"
@@ -45,6 +47,8 @@ public:
     void UpdateGraph(ConnectionGraph graph);
     void SendPendingGraphSnapshots();
     void BroadcastTime(uint64_t timestamp_ns);
+    enum class ReaderState { Idle, Active, Failed };
+    void UpdateReaderStatus(ChannelId id, ReaderQos qos, ReaderState state);
 
     // With protobuf_alternative, reports whether a JSON subscriber is ready.
     bool BroadcastMessage(ChannelId channel_id, uint64_t timestamp_ns,
@@ -52,6 +56,7 @@ public:
                           bool protobuf_alternative = false);
     struct Demand {
         std::unordered_set<ChannelId> channels;
+        size_t active_clients = 0;
         bool graph = false;
         bool graph_snapshot_pending = false;
         bool topology_changed = false;
@@ -65,6 +70,15 @@ public:
 private:
     enum class FrameKind { Text, Graph, BinaryControl, Clock, LatestTopic };
     using InitialFrames = std::vector<std::shared_ptr<const std::string>>;
+
+    struct InitialCatalog {
+        std::shared_ptr<const std::string> server_info;
+        std::vector<std::shared_ptr<const std::string>> channels;
+        std::once_flag build_frames;
+        std::shared_ptr<const InitialFrames> frames;
+
+        std::shared_ptr<const InitialFrames> GetFrames();
+    };
 
     struct Frame {
         std::shared_ptr<const std::string> payload;
@@ -90,6 +104,7 @@ private:
         bool graph_initialized = false;
         bool graph_delta = false;
         bool graph_queued = false;
+        bool service_call_events = false;
         bool closing = false;
         std::optional<std::string> close_payload;
         std::optional<int> fragment_opcode;
@@ -109,6 +124,7 @@ private:
         uint64_t coalesced_topic_frames = 0;
         uint64_t rejected_requests = 0;
         uint64_t expired_requests = 0;
+        uint64_t dropped_service_call_events = 0;
         uint64_t next_frame_sequence = 0;
         std::deque<Frame> data_frames;
         std::list<Frame> latest_frames;
@@ -186,6 +202,7 @@ private:
         nlohmann::json message;
         std::string binary;
         size_t cost;
+        std::chrono::steady_clock::time_point queued;
         std::chrono::steady_clock::time_point expires;
     };
     struct RequestQueue {
@@ -204,6 +221,11 @@ private:
         }
     };
 
+    struct ReaderStatus {
+        ReaderQos qos;
+        ReaderState state = ReaderState::Idle;
+    };
+
     BridgeOptions options_;
     std::unique_ptr<ControlBackend> backend_;
     std::string auth_token_;
@@ -220,18 +242,22 @@ private:
     mg_context* context_ = nullptr;
     std::atomic<bool> running_{false};
     std::string session_id_;
+    std::chrono::steady_clock::time_point session_start_;
 
     mutable std::mutex mutex_;
     ChannelId next_channel_id_ = 1;
-    std::unordered_map<ChannelId, std::string> channels_;
+    std::unordered_map<ChannelId, std::shared_ptr<const std::string>> channels_;
+    std::unordered_map<ChannelId, ReaderStatus> reader_status_;
     std::unordered_set<ChannelId> protobuf_alternatives_;
-    std::shared_ptr<const InitialFrames> initial_frames_;
+    std::shared_ptr<InitialCatalog> initial_catalog_;
     std::unordered_map<const mg_connection*, std::unique_ptr<ClientInfo>>
         clients_;
     // Client pointers are valid while indexed. All access holds mutex_.
     std::unordered_map<ClientId, ClientInfo*> active_clients_;
     std::unordered_map<ChannelId, std::unordered_map<ClientInfo*, Subscriber>>
         subscribers_;
+    std::unordered_map<ChannelId, std::array<Frame, 2>> retained_topics_;
+    size_t retained_bytes_ = 0;
     uint64_t demand_revision_ = 0;
     bool topology_changed_ = false;
     std::condition_variable demand_changed_;
@@ -241,13 +267,24 @@ private:
     uint64_t graph_revision_ = 0;
     std::shared_ptr<const std::string> graph_snapshot_;
 
-    static const char* kSubprotocolList[];
+    const char* offered_subprotocols_[2] = {};
     mg_websocket_subprotocols subprotocols_{};
+
+    bool OffersSubprotocol(const char* name) const;
 
     // Call with mutex_ held. Socket I/O runs only in the client's sender.
     void Enqueue(ClientInfo& client, Frame frame);
+    bool EnqueueTopic(ClientInfo& client, const Subscriber& subscriber,
+                      const Frame& sample);
+    void ReplaceRetainedSample(Frame& retained, Frame sample);
     void EnqueueRequestError(ClientInfo& client, const nlohmann::json& request,
                              const char* message);
+    void EnqueueServiceCallEvent(
+        ClientInfo& client, const nlohmann::json& request, const char* outcome,
+        std::chrono::steady_clock::time_point queued,
+        std::optional<std::chrono::steady_clock::time_point> started,
+        std::chrono::steady_clock::time_point finished,
+        const nlohmann::json* response = nullptr);
     void MarkClientClosing(ClientInfo& client);
     const char* AddSubscription(
         ClientInfo& client, ChannelId channel, SubscriptionId id,
@@ -263,8 +300,8 @@ private:
                              bool subscribe);
     void HandleGraphSubscription(ClientInfo& client,
                                  const nlohmann::json& request, bool subscribe);
-    void BroadcastTextLocked(std::string text);
-    std::shared_ptr<const InitialFrames> GetInitialFramesLocked();
+    void BroadcastTextLocked(const std::shared_ptr<const std::string>& payload);
+    std::shared_ptr<InitialCatalog> GetInitialCatalogLocked();
     void SendLoop(mg_connection* conn, ClientInfo& client);
     void RequestLoop(RequestQueue& requests, bool poll_control);
     void CancelRequests(RequestQueue& requests, ClientId client);

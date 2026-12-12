@@ -20,6 +20,7 @@ namespace tools {
 namespace bridge {
 
 constexpr char kSubprotocol[] = "autolink.websocket.v1";
+constexpr char kFoxgloveSubprotocol[] = "foxglove.websocket.v1";
 constexpr uint16_t kDefaultPort = 8765;
 
 using ChannelId = uint32_t;
@@ -39,6 +40,17 @@ enum class ClientOpcode : uint8_t {
     TIMED_MESSAGE_DATA = 4,
 };
 
+struct ReaderQos {
+    uint32_t depth = 1;
+    bool best_effort = false;
+    bool transient_local = false;
+
+    bool operator!=(const ReaderQos& other) const {
+        return depth != other.depth || best_effort != other.best_effort ||
+               transient_local != other.transient_local;
+    }
+};
+
 struct ChannelWithoutId {
     std::string topic;
     std::string encoding;
@@ -46,6 +58,8 @@ struct ChannelWithoutId {
     std::string schema;  // base64-encoded FileDescriptorSet for protobuf
     std::optional<std::string> schema_encoding;
     std::string protobuf_schema;  // Optional alternative for JSON channels.
+    bool retain_latest = false;
+    std::optional<ReaderQos> reader_qos = std::nullopt;
 };
 
 struct Channel : ChannelWithoutId {
@@ -71,6 +85,8 @@ struct BridgeOptions {
     static constexpr unsigned kMaxSendTimeoutMs = 30'000;
     std::string host = "127.0.0.1";
     uint16_t port = kDefaultPort;
+    /** "autolink" or "foxglove". Exactly one subprotocol is offered. */
+    std::string subprotocol = "autolink";
     /** "protobuf" (default) or "json". */
     std::string encoding = "protobuf";
     std::string server_name = "autolink_bridge";
@@ -91,6 +107,8 @@ struct BridgeOptions {
     bool allow_parameter_read = true;
     bool allow_parameter_subscribe = true;
     bool publish_time = false;
+    bool system_info = false;
+    bool client_count = false;
     bool allow_raw_topics = false;
     bool allow_raw_publish = false;
     size_t send_buffer_limit = 10'000'000;

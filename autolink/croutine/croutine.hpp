@@ -42,6 +42,9 @@ public:
     virtual ~CRoutine();
 
     // static interfaces
+    // Defined in croutine.cpp. Callers in other DSOs must not inline these:
+    // a thread_local defined here is re-initialized (wiped back to null) on
+    // the first access from each DSO.
     static void Yield();
     static void Yield(const RoutineState& state);
     static void SetMainContext(const std::shared_ptr<RoutineContext>& context);
@@ -123,23 +126,6 @@ private:
     static thread_local char* main_stack_;
 };
 
-inline void CRoutine::Yield(const RoutineState& state) {
-    auto routine = GetCurrentRoutine();
-    routine->set_state(state);
-    SwapContext(GetCurrentRoutine()->GetStack(), GetMainStack());
-}
-
-inline void CRoutine::Yield() {
-    SwapContext(GetCurrentRoutine()->GetStack(), GetMainStack());
-}
-
-inline CRoutine* CRoutine::GetCurrentRoutine() {
-    return current_routine_;
-}
-
-inline char** CRoutine::GetMainStack() {
-    return &main_stack_;
-}
 
 inline RoutineContext* CRoutine::GetContext() {
     return context_.get();

@@ -47,6 +47,8 @@ public:
     bool EncodeJson(const std::string& json, std::string* bytes) const;
     bool DecodeJson(const std::string& bytes, std::string* json,
                     bool emit_defaults = false) const;
+    std::unique_ptr<google::protobuf::Message> Parse(
+        const std::string& bytes) const;
 
 private:
     ProtobufSchema() = default;
