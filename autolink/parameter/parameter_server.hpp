@@ -17,6 +17,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -28,6 +29,8 @@
 namespace autolink {
 
 class Node;
+template <typename MessageT>
+class Writer;
 
 /**
  * @class ParameterServer
@@ -80,9 +83,12 @@ public:
     void ListParameters(std::vector<Parameter>* parameters);
 
 private:
+    void SetParameterProto(const Param& parameter);
+
     std::shared_ptr<Node> node_;
     std::mutex param_map_mutex_;
     std::unordered_map<std::string, Param> param_map_;
+    std::shared_ptr<Writer<proto::ParameterEvent>> event_writer_;
 
     std::shared_ptr<Service<ParamName, Param>> get_parameter_service_;
     std::shared_ptr<Service<Param, BoolResult>> set_parameter_service_;

@@ -18,12 +18,19 @@
 #include "autolink/common/log.hpp"
 #include "autolink/node/node.hpp"
 #include "autolink/parameter/parameter_service_names.hpp"
+#include "autolink/transport/qos/qos_profile_conf.hpp"
 
 namespace autolink {
 
 ParameterServer::ParameterServer(const std::shared_ptr<Node>& node)
     : node_(node) {
     auto name = node_->Name();
+    proto::RoleAttributes events;
+    events.set_channel_name(ParameterEventChannel(name));
+    *events.mutable_qos_profile() =
+        transport::QosProfileConf::QOS_PROFILE_PARAM_EVENT;
+    events.mutable_qos_profile()->set_depth(PARAMETER_EVENT_QUEUE_DEPTH);
+    event_writer_ = node_->CreateWriter<proto::ParameterEvent>(events);
     get_parameter_service_ = node_->CreateService<ParamName, Param>(
         FixParameterServiceName(name, GET_PARAMETER_SERVICE_NAME),
         [this](const std::shared_ptr<ParamName>& request,
@@ -41,8 +48,7 @@ ParameterServer::ParameterServer(const std::shared_ptr<Node>& node)
         FixParameterServiceName(name, SET_PARAMETER_SERVICE_NAME),
         [this](const std::shared_ptr<Param>& request,
                std::shared_ptr<BoolResult>& response) {
-            std::lock_guard<std::mutex> lock(param_map_mutex_);
-            param_map_[request->name()] = *request;
+            SetParameterProto(*request);
             response->set_value(true);
         });
 
@@ -69,13 +75,32 @@ ParameterServer::ParameterServer(const std::shared_ptr<Node>& node)
 }
 
 void ParameterServer::SetParameter(const Parameter& parameter) {
+    SetParameterProto(parameter.ToProtoParam());
+}
+
+void ParameterServer::SetParameterProto(const Param& parameter) {
     std::lock_guard<std::mutex> lock(param_map_mutex_);
-    param_map_[parameter.Name()] = parameter.ToProtoParam();
+    param_map_[parameter.name()] = parameter;
+    // Keep publication in the same order as concurrent parameter mutations.
+    if (event_writer_ && parameter.ByteSizeLong() < MAX_PARAMETER_EVENT_BYTES) {
+        proto::ParameterEvent event;
+        *event.mutable_updated() = parameter;
+        if (event.ByteSizeLong() <= MAX_PARAMETER_EVENT_BYTES) {
+            event_writer_->Write(event);
+        }
+    }
 }
 
 void ParameterServer::UnsetParameter(const std::string& parameter_name) {
     std::lock_guard<std::mutex> lock(param_map_mutex_);
-    param_map_.erase(parameter_name);
+    if (param_map_.erase(parameter_name) && event_writer_ &&
+        parameter_name.size() < MAX_PARAMETER_EVENT_BYTES) {
+        proto::ParameterEvent event;
+        event.mutable_removed()->set_value(parameter_name);
+        if (event.ByteSizeLong() <= MAX_PARAMETER_EVENT_BYTES) {
+            event_writer_->Write(event);
+        }
+    }
 }
 
 bool ParameterServer::GetParameter(const std::string& parameter_name,

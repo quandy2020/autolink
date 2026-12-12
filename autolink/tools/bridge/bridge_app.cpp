@@ -325,8 +325,10 @@ void BridgeApp::PublishMetrics(const bridge::WebSocketServer::Demand& demand,
         return;
     }
     next_metrics_ = now + kMetricsInterval;
-    const auto timestamp =
-        (options_.publish_time ? Clock::Now() : Time::Now()).ToNanosecond();
+    const auto timestamp = options_.publish_time
+                               ? server_->SampleClock()
+                               : bridge::WebSocketServer::SampleTime{
+                                     Time::Now().ToNanosecond()};
     if (system_info) {
         server_->BroadcastMessage(
             system_info_channel_, timestamp,
@@ -394,13 +396,15 @@ void BridgeApp::CreateReader(const std::string& topic, ChannelEntry& entry) {
                 if (!server || !message) {
                     return;
                 }
-                auto timestamp = message->timestamp;
-                if (publish_time) {
-                    timestamp = Clock::Now().ToNanosecond();
-                } else if (timestamp == 0) {
-                    timestamp = Time::Now().ToNanosecond();
-                }
+                const auto timestamp = publish_time
+                    ? server->SampleClock()
+                    : bridge::WebSocketServer::SampleTime{
+                          message->timestamp != 0 ? message->timestamp
+                                                  : Time::Now().ToNanosecond()};
                 if (foxglove != bridge::FoxgloveKind::kNone && foxglove_source) {
+                    if (!server->ShouldTranscode(id)) {
+                        return;
+                    }
                     auto decoded = foxglove_source->Parse(message->message);
                     auto payload = std::make_shared<std::string>();
                     if (!decoded ||
@@ -457,7 +461,7 @@ void BridgeApp::Refresh() {
     graph_requested_ = graph;
 
     if (options_.publish_time && now >= next_clock_) {
-        server_->BroadcastTime(Clock::Now().ToNanosecond());
+        server_->BroadcastTime();
         next_clock_ = now + kBridgeWakeInterval;
     }
     PublishMetrics(demand, now);

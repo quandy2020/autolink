@@ -11,6 +11,7 @@
 #include <limits>
 #include <string_view>
 
+#include "autolink/time/clock.hpp"
 #include "autolink/tools/bridge/base64.hpp"
 #include "autolink/tools/bridge/websocket_limits.h"
 #include "autolink/tools/bridge/websocket_transport.h"
@@ -37,6 +38,7 @@ constexpr size_t kMaxControlRequest = AUTOLINK_BRIDGE_WS_TEXT_LIMIT;
 constexpr size_t kMaxBinaryRequest = AUTOLINK_BRIDGE_WS_BINARY_LIMIT;
 constexpr size_t kRequestBufferLimit = 32 * 1024 * 1024;
 constexpr uint32_t kMaxRequestQueueMs = 3000;
+constexpr auto kMaxControlPollDefer = std::chrono::milliseconds(100);
 constexpr size_t kAssetRequestsPerClient = 4;
 constexpr size_t kAssetRequestLimit = 16;
 constexpr auto kShutdownCloseGrace = std::chrono::milliseconds(250);
@@ -401,6 +403,10 @@ bool WebSocketServer::Start() {
     session_id_ = std::to_string(
         std::chrono::system_clock::now().time_since_epoch().count());
     session_start_ = std::chrono::steady_clock::now();
+    track_clock_rewinds_ =
+        options_.publish_time && Clock::mode() == ClockMode::MODE_MOCK;
+    last_clock_time_.reset();
+    clock_generation_ = 0;
     initial_catalog_.reset();
     const std::string bind_host =
         host.find(':') != std::string::npos && host.front() != '['
@@ -466,10 +472,9 @@ void WebSocketServer::Stop() {
         asset_requests_.ready.notify_one();
         control_requests_.Clear();
         asset_requests_.Clear();
-        for (auto& [_, samples] : retained_topics_) {
-            samples = {};
+        while (!retained_order_.empty()) {
+            DropRetainedSample(*retained_order_.front());
         }
-        retained_bytes_ = 0;
         for (auto& [_, client] : clients_) {
             if (!client->closing) {
                 client->close_payload = CloseStatus(1001);  // Going Away
@@ -500,6 +505,8 @@ void WebSocketServer::Enqueue(ClientInfo& client, Frame frame) {
     const auto cost = frame.Cost();
     frame.enqueue_sequence = client.next_frame_sequence++;
     if (frame.IsData()) {
+        frame.requires_controls_before =
+            std::max(frame.requires_controls_before, client.clock_reset_barrier);
         const bool is_clock = frame.kind == FrameKind::Clock;
         const auto limit =
             options_.send_buffer_limit - client.in_flight_data_bytes;
@@ -556,6 +563,9 @@ void WebSocketServer::MarkClientClosing(ClientInfo& client) {
         return;
     }
     client.closing = true;
+    if (client.request_cancelled) {
+        client.request_cancelled->store(true, std::memory_order_relaxed);
+    }
     active_clients_.erase(client.id);
     if (client.graph_subscribed) {
         NotifyDemandChange();
@@ -705,7 +715,7 @@ void WebSocketServer::RemoveChannels(
         const auto retained = retained_topics_.find(id);
         if (retained != retained_topics_.end()) {
             for (auto& sample : retained->second) {
-                ReplaceRetainedSample(sample, {});
+                DropRetainedSample(sample);
             }
             retained_topics_.erase(retained);
         }
@@ -756,6 +766,11 @@ void WebSocketServer::UpdateGraph(ConnectionGraph graph) {
     std::unique_lock<std::mutex> lock(mutex_);
     for (const auto& [_, client] : clients_) {
         if (client->graph_subscribed && !client->closing) {
+            if (changed) {
+                client->graph_snapshot_oversized = false;
+            } else if (client->graph_snapshot_oversized) {
+                continue;
+            }
             if (!client->graph_initialized ||
                 (changed && client->graph_queued)) {
                 needs_snapshot = true;
@@ -785,7 +800,8 @@ void WebSocketServer::UpdateGraph(ConnectionGraph graph) {
 
     lock.lock();
     for (auto& [_, client] : clients_) {
-        if (!client->graph_subscribed || client->closing) {
+        if (!client->graph_subscribed || client->closing ||
+            client->graph_snapshot_oversized) {
             continue;
         }
         // New subscriptions during serialization can start with the next
@@ -796,15 +812,14 @@ void WebSocketServer::UpdateGraph(ConnectionGraph graph) {
                     DropQueuedGraph(*client);
                     ++client->coalesced_graph_frames;
                 }
-                Enqueue(*client, {snapshot, std::nullopt, 0, FrameKind::Graph});
-                client->graph_initialized = true;
+                EnqueueGraph(*client, snapshot, true);
             }
         } else if (changed) {
             // The sender may have dequeued a graph frame during serialization.
             const auto& incremental = client->graph_delta ? delta_update : update;
             const auto& payload = incremental ? incremental : snapshot;
             if (payload) {
-                Enqueue(*client, {payload, std::nullopt, 0, FrameKind::Graph});
+                EnqueueGraph(*client, payload, !incremental);
             }
         }
     }
@@ -827,6 +842,32 @@ void WebSocketServer::DropQueuedGraph(ClientInfo& client) {
     client.graph_queued = false;
 }
 
+void WebSocketServer::EnqueueGraph(
+    ClientInfo& client, const std::shared_ptr<const std::string>& payload,
+    bool snapshot) {
+    Frame frame{payload, std::nullopt, 0, FrameKind::Graph};
+    const auto available = kControlBufferLimit -
+        std::min(kControlBufferLimit, client.OutstandingControlBytes());
+    if (frame.Cost() <= available) {
+        Enqueue(client, std::move(frame));
+        client.graph_initialized = true;
+        return;
+    }
+
+    // Missing any graph revision invalidates the client's delta base.
+    client.graph_initialized = false;
+    ++client.deferred_graph_frames;
+    if (snapshot && frame.Cost() > kControlBufferLimit) {
+        client.graph_snapshot_oversized = true;
+        static const auto status = std::make_shared<const std::string>(
+            R"({"op":"status","level":2,"message":"Connection graph snapshot exceeds the control frame budget"})");
+        Frame warning{status, std::nullopt};
+        if (warning.Cost() <= available) {
+            Enqueue(client, std::move(warning));
+        }
+    }
+}
+
 std::shared_ptr<const std::string> WebSocketServer::GraphSnapshot(
     const ConnectionGraph& graph) {
     if (!graph_snapshot_) {
@@ -842,24 +883,38 @@ void WebSocketServer::SendPendingGraphSnapshots() {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& [_, client] : clients_) {
         if (!client->closing && client->graph_subscribed &&
-            !client->graph_initialized) {
-            Enqueue(*client, {snapshot, std::nullopt, 0, FrameKind::Graph});
-            client->graph_initialized = true;
+            !client->graph_initialized && !client->graph_snapshot_oversized) {
+            EnqueueGraph(*client, snapshot, true);
         }
     }
 }
 
-void WebSocketServer::ReplaceRetainedSample(Frame& retained, Frame sample) {
-    if (retained.payload) {
-        DCHECK_LE(retained.Cost(), retained_bytes_);
-        retained_bytes_ -= retained.Cost();
-        retained = {};
+void WebSocketServer::DropRetainedSample(RetainedSample& retained) {
+    if (!retained.frame.payload) {
+        return;
     }
-    if (sample.payload && sample.payload->size() <= kMaxRetainedSample &&
-        sample.Cost() <= kRetainedBufferLimit - retained_bytes_) {
-        retained_bytes_ += sample.Cost();
-        retained = std::move(sample);
+    DCHECK_LE(retained.frame.Cost(), retained_bytes_);
+    retained_bytes_ -= retained.frame.Cost();
+    retained_order_.erase(retained.position);
+    retained.frame = {};
+}
+
+void WebSocketServer::ReplaceRetainedSample(RetainedSample& retained,
+                                            Frame sample) {
+    DropRetainedSample(retained);
+    if (sample.payload->size() > kMaxRetainedSample) {
+        return;
     }
+    const auto cost = sample.Cost();
+    DCHECK_LE(cost, kRetainedBufferLimit);
+    while (cost > kRetainedBufferLimit - retained_bytes_) {
+        DCHECK(!retained_order_.empty());
+        DropRetainedSample(*retained_order_.front());
+        ++retained_sample_evictions_;
+    }
+    retained.position = retained_order_.insert(retained_order_.end(), &retained);
+    retained_bytes_ += cost;
+    retained.frame = std::move(sample);
 }
 
 bool WebSocketServer::EnqueueTopic(ClientInfo& client,
@@ -878,27 +933,58 @@ bool WebSocketServer::EnqueueTopic(ClientInfo& client,
     return true;
 }
 
+bool WebSocketServer::ShouldTranscode(ChannelId channel_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!running_) {
+        return false;
+    }
+    if (retained_topics_.count(channel_id)) {
+        return true;
+    }
+    const auto listeners = subscribers_.find(channel_id);
+    if (listeners == subscribers_.end()) {
+        return false;
+    }
+    std::optional<std::chrono::steady_clock::time_point> now;
+    for (const auto& [_, subscriber] : listeners->second) {
+        if (subscriber.interval.count() == 0) {
+            return true;
+        }
+        if (!now) {
+            now = std::chrono::steady_clock::now();
+        }
+        if (*now >= subscriber.next_delivery) {
+            return true;
+        }
+    }
+    for (const auto& [client, _] : listeners->second) {
+        ++client->rate_limited_topic_frames;
+        ++client->skipped_topic_transcodes;
+    }
+    return false;
+}
+
 bool WebSocketServer::BroadcastMessage(
-    ChannelId channel_id, uint64_t timestamp_ns,
+    ChannelId channel_id, SampleTime time,
     std::shared_ptr<const std::string> payload, bool protobuf_alternative) {
     if (!running_ || !payload) {
         return false;
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!running_) {
+    if (!running_ || time.clock_generation != clock_generation_) {
         return false;
     }
-    const Frame sample{payload, std::nullopt, timestamp_ns};
+    const Frame sample{payload, std::nullopt, time.timestamp_ns};
     bool json_ready = false;
     if (const auto retained = retained_topics_.find(channel_id);
         retained != retained_topics_.end()) {
-        if (!protobuf_alternative || protobuf_alternatives_.count(channel_id)) {
-            ReplaceRetainedSample(retained->second[protobuf_alternative], sample);
-        }
         if (protobuf_alternative) {
             // The next JSON representation belongs to this native sample.
-            ReplaceRetainedSample(retained->second[0], {});
+            DropRetainedSample(retained->second[0]);
             json_ready = payload->size() <= kMaxRetainedSample;
+        }
+        if (!protobuf_alternative || protobuf_alternatives_.count(channel_id)) {
+            ReplaceRetainedSample(retained->second[protobuf_alternative], sample);
         }
     }
     const auto listeners = subscribers_.find(channel_id);
@@ -939,11 +1025,58 @@ bool WebSocketServer::BroadcastMessage(
     return json_ready;
 }
 
-void WebSocketServer::BroadcastTime(uint64_t timestamp_ns) {
-    auto frame = std::make_shared<std::string>(9, '\0');
-    (*frame)[0] = static_cast<char>(BinaryOpcode::TIME);
-    WriteUint64LE(reinterpret_cast<uint8_t*>(frame->data()) + 1, timestamp_ns);
+namespace {
+std::shared_ptr<const std::string> TimePayload(uint64_t timestamp_ns) {
+    auto payload = std::make_shared<std::string>(9, '\0');
+    (*payload)[0] = static_cast<char>(BinaryOpcode::TIME);
+    WriteUint64LE(reinterpret_cast<uint8_t*>(payload->data()) + 1, timestamp_ns);
+    return payload;
+}
+}  // namespace
+
+WebSocketServer::SampleTime WebSocketServer::SampleClock() {
+    if (!track_clock_rewinds_) {
+        return {Clock::Now().ToNanosecond()};
+    }
     std::lock_guard<std::mutex> lock(mutex_);
+    return SampleClockLocked();
+}
+
+WebSocketServer::SampleTime WebSocketServer::SampleClockLocked() {
+    const auto timestamp_ns = Clock::Now().ToNanosecond();
+    if (!track_clock_rewinds_ || !running_) {
+        return {timestamp_ns, clock_generation_};
+    }
+    const bool rewind = last_clock_time_ && timestamp_ns < *last_clock_time_;
+    if (rewind) {
+        auto payload = TimePayload(timestamp_ns);
+        ++clock_generation_;
+        while (!retained_order_.empty()) {
+            DropRetainedSample(*retained_order_.front());
+        }
+        for (auto& [_, client] : clients_) {
+            if (client->closing) {
+                continue;
+            }
+            client->topic_frames_discarded_on_rewind +=
+                client->data_frames.size() + client->latest_frames.size();
+            client->ClearDataFrames();
+            client->clock_reset_barrier = client->next_frame_sequence + 1;
+            Enqueue(*client, {payload, std::nullopt, 0, FrameKind::BinaryControl});
+        }
+    }
+    last_clock_time_ = timestamp_ns;
+    return {timestamp_ns, clock_generation_};
+}
+
+void WebSocketServer::BroadcastTime() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto previous_generation = clock_generation_;
+    const auto time = SampleClockLocked();
+    if (!running_ || time.clock_generation != previous_generation) {
+        return;
+    }
+    auto frame = TimePayload(time.timestamp_ns);
     for (auto& [_, client] : clients_) {
         Enqueue(*client, {frame, std::nullopt, 0, FrameKind::Clock});
     }
@@ -960,7 +1093,8 @@ WebSocketServer::Demand WebSocketServer::TakeDemand() {
     for (const auto& [_, client] : clients_) {
         if (!client->closing && client->graph_subscribed) {
             demand.graph = true;
-            demand.graph_snapshot_pending |= !client->graph_initialized;
+            demand.graph_snapshot_pending |=
+                !client->graph_initialized && !client->graph_snapshot_oversized;
         }
     }
     demand.revision = demand_revision_;
@@ -993,6 +1127,7 @@ void WebSocketServer::SendLoop(mg_connection* conn, ClientInfo& client) {
         // Release the previous frame's budget on the next pass through the
         // queue lock.
         client.in_flight_data_bytes = 0;
+        client.in_flight_control_bytes = 0;
         if (sent_topic_bytes != 0) {
             ++client.sent_topic_frames;
             client.sent_topic_bytes += sent_topic_bytes;
@@ -1048,7 +1183,9 @@ void WebSocketServer::SendLoop(mg_connection* conn, ClientInfo& client) {
             } else {
                 frame = std::move(client.control_frames.front());
                 client.control_frames.pop_front();
-                client.queued_control_bytes -= frame.Cost();
+                const auto cost = frame.Cost();
+                client.queued_control_bytes -= cost;
+                client.in_flight_control_bytes = cost;
                 if (frame.kind == FrameKind::Graph) {
                     client.graph_queued = false;
                 }
@@ -1081,6 +1218,7 @@ void WebSocketServer::SendLoop(mg_connection* conn, ClientInfo& client) {
         if (result <= 0 || static_cast<size_t>(result) != size) {
             lock.lock();
             client.in_flight_data_bytes = 0;
+            client.in_flight_control_bytes = 0;
             ++failed_frame_writes_;
             MarkClientClosing(client);
             return;
@@ -1487,21 +1625,32 @@ bool WebSocketServer::OnMessage(mg_connection* conn, int opcode,
             {"topicFramesRateLimited", client.rate_limited_topic_frames},
             {"topicFramesOversized", client.oversized_topic_frames},
             {"jsonEncodesSkippedByRateLimit", client.skipped_json_encodes},
+            {"topicTranscodesSkippedByRateLimit", client.skipped_topic_transcodes},
             {"retainedTopics", retained_topics_.size()},
             {"retainedTopicBytes", retained_bytes_},
+            {"retainedSampleEvictions", retained_sample_evictions_},
             {"queuedDataBytes", client.queued_data_bytes},
             {"inFlightDataBytes", client.in_flight_data_bytes},
             {"queuedDataFrames",
              client.data_frames.size() + client.latest_frames.size() +
                  client.pending_clock.has_value()},
             {"clockFramesCoalesced", client.coalesced_clock_frames},
+            {"clockRewinds", clock_generation_},
+            {"topicFramesDiscardedOnRewind",
+             client.topic_frames_discarded_on_rewind},
             {"topicFramesCoalesced", client.coalesced_topic_frames},
             {"queuedControlBytes", client.queued_control_bytes},
+            {"inFlightControlBytes", client.in_flight_control_bytes},
             {"queuedControlFrames", client.control_frames.size()},
             {"graphFramesCoalesced", client.coalesced_graph_frames},
+            {"graphFramesDeferred", client.deferred_graph_frames},
+            {"graphSnapshotOversized", client.graph_snapshot_oversized},
             {"controlRequestsRejected", client.rejected_requests},
             {"controlRequestsExpired", client.expired_requests},
             {"serviceCallEventsDropped", client.dropped_service_call_events},
+            {"parameterUpdatesDeferred", client.deferred_parameter_updates},
+            {"serviceCatalogUpdatesDeferred",
+             client.deferred_service_catalog_updates},
             {"pendingControlRequests", control_requests_.count},
             {"pendingControlBytes", control_requests_.bytes},
             {"pendingAssetRequests", asset_requests_.count},
@@ -1555,6 +1704,7 @@ void WebSocketServer::HandleGraphSubscription(ClientInfo& client,
             client.graph_subscribed = subscribe;
             client.graph_delta = use_delta;
             client.graph_initialized = false;
+            client.graph_snapshot_oversized = false;
             NotifyDemandChange();
         }
         if (!request.contains("id")) {
@@ -1802,7 +1952,7 @@ void WebSocketServer::HandleSubscriptions(ClientInfo& client,
         }
         auto& subscriber = subscribers_.at(channel).at(&client);
         const auto& sample =
-            retained_topics_.at(channel)[subscriber.protobuf_alternative];
+            retained_topics_.at(channel)[subscriber.protobuf_alternative].frame;
         if (sample.payload && EnqueueTopic(client, subscriber, sample) &&
             subscriber.interval.count() != 0) {
             subscriber.next_delivery =
@@ -1922,7 +2072,7 @@ void WebSocketServer::EnqueueServiceCallEvent(
     Frame frame{std::make_shared<const std::string>(
                     event.dump(-1, ' ', false, Json::error_handler_t::replace)),
                 std::nullopt};
-    if (client.queued_control_bytes + frame.Cost() > kServiceEventQueueTarget) {
+    if (client.OutstandingControlBytes() + frame.Cost() > kServiceEventQueueTarget) {
         ++client.dropped_service_call_events;
         return;
     }
@@ -1946,7 +2096,11 @@ void WebSocketServer::RequestLoop(RequestQueue& requests, bool poll_control) {
         if (!running_) {
             break;
         }
-        const bool poll_due = poll_control && Clock::now() >= next_poll;
+        const auto now = Clock::now();
+        const bool poll_due =
+            poll_control && now >= next_poll &&
+            (requests.ready_clients.empty() ||
+             now - next_poll >= kMaxControlPollDefer);
         const bool cleanup_due = poll_control && client_cleanup_pending_;
         if (poll_due || cleanup_due) {
             std::unordered_set<ClientId> clients;
@@ -1963,6 +2117,36 @@ void WebSocketServer::RequestLoop(RequestQueue& requests, bool poll_control) {
                 try {
                     for (auto& notice : backend_->Poll(clients)) {
                         std::lock_guard<std::mutex> send_lock(mutex_);
+                        if (notice.on_enqueued) {
+                            const auto target = active_clients_.find(notice.client);
+                            if (target == active_clients_.end()) {
+                                continue;
+                            }
+                            auto& client = *target->second;
+                            Frame frame{std::move(notice.payload), std::nullopt};
+                            Frame follow_up{std::move(notice.follow_up),
+                                            std::nullopt};
+                            const auto cost =
+                                frame.Cost() +
+                                (follow_up.payload ? follow_up.Cost() : 0);
+                            const auto available = kControlBufferLimit -
+                                std::min(kControlBufferLimit,
+                                         client.OutstandingControlBytes());
+                            if (cost > available) {
+                                if (notice.kind == PollNoticeKind::ServiceCatalog) {
+                                    ++client.deferred_service_catalog_updates;
+                                } else {
+                                    ++client.deferred_parameter_updates;
+                                }
+                                continue;
+                            }
+                            Enqueue(client, std::move(frame));
+                            if (follow_up.payload) {
+                                Enqueue(client, std::move(follow_up));
+                            }
+                            notice.on_enqueued();
+                            continue;
+                        }
                         SendReplyLocked(notice.client,
                                         std::move(notice.payload));
                     }
@@ -2008,17 +2192,32 @@ void WebSocketServer::RequestLoop(RequestQueue& requests, bool poll_control) {
                                     std::nullopt, started);
             continue;
         }
+        const auto& op = request.message["op"];
+        const bool fetch_asset = op == "fetchAsset";
+        const bool service_call = op == "callService";
+        const bool parameter_read =
+            op == "getParameters" || op == "subscribeParameterUpdates";
+        std::shared_ptr<std::atomic<bool>> cancelled;
+        if (fetch_asset || service_call || parameter_read || op == "publish") {
+            auto& signal = client->second->request_cancelled;
+            if (!signal) {
+                signal = std::make_shared<std::atomic<bool>>(false);
+            }
+            cancelled = signal;
+        }
         lock.unlock();
         Json response;
         std::string binary_reply;
         std::vector<ControlReply> notices;
         try {
-            if (request.message["op"] == "fetchAsset") {
-                response = backend_->FetchAsset(request.message, &binary_reply);
+            if (fetch_asset) {
+                response = backend_->FetchAsset(request.message, *cancelled,
+                                                 &binary_reply);
             } else {
                 response = backend_->Handle(client_id, request.message,
                                             std::move(request.binary),
-                                            request.expires, &binary_reply,
+                                            request.expires, cancelled.get(),
+                                            &binary_reply,
                                             &notices);
             }
         } catch (const std::exception& error) {
@@ -2034,9 +2233,11 @@ void WebSocketServer::RequestLoop(RequestQueue& requests, bool poll_control) {
                             {"message", "Invalid or failed request"}};
             }
         }
+        if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+            continue;
+        }
         const auto finished = Clock::now();
         const bool has_binary_reply = !binary_reply.empty();
-        const bool service_call = request.message["op"] == "callService";
         const char* outcome = "failed";
         if (service_call) {
             if (has_binary_reply ||

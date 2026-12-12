@@ -46,12 +46,19 @@ public:
     void RemoveChannels(const std::vector<ChannelId>& channel_ids);
     void UpdateGraph(ConnectionGraph graph);
     void SendPendingGraphSnapshots();
-    void BroadcastTime(uint64_t timestamp_ns);
+    struct SampleTime {
+        uint64_t timestamp_ns;
+        uint64_t clock_generation = 0;
+    };
+    SampleTime SampleClock();
+    void BroadcastTime();
     enum class ReaderState { Idle, Active, Failed };
     void UpdateReaderStatus(ChannelId id, ReaderQos qos, ReaderState state);
+    // Preflight for channels whose subscribers all use the transcoded payload.
+    bool ShouldTranscode(ChannelId channel_id);
 
     // With protobuf_alternative, reports whether a JSON subscriber is ready.
-    bool BroadcastMessage(ChannelId channel_id, uint64_t timestamp_ns,
+    bool BroadcastMessage(ChannelId channel_id, SampleTime time,
                           std::shared_ptr<const std::string> payload,
                           bool protobuf_alternative = false);
     struct Demand {
@@ -97,6 +104,11 @@ private:
         }
     };
 
+    struct RetainedSample {
+        Frame frame;
+        std::list<RetainedSample*>::iterator position;
+    };
+
     struct ClientInfo {
         ClientId id = 0;
         std::unordered_map<SubscriptionId, ChannelId> subscription_channels;
@@ -104,14 +116,17 @@ private:
         bool graph_initialized = false;
         bool graph_delta = false;
         bool graph_queued = false;
+        bool graph_snapshot_oversized = false;
         bool service_call_events = false;
         bool closing = false;
+        std::shared_ptr<std::atomic<bool>> request_cancelled;
         std::optional<std::string> close_payload;
         std::optional<int> fragment_opcode;
         std::string fragments;
         size_t queued_data_bytes = 0;
         size_t in_flight_data_bytes = 0;
         size_t queued_control_bytes = 0;
+        size_t in_flight_control_bytes = 0;
         uint64_t dropped_data = 0;
         uint64_t dropped_data_bytes = 0;
         uint64_t sent_topic_frames = 0;
@@ -119,13 +134,19 @@ private:
         uint64_t rate_limited_topic_frames = 0;
         uint64_t oversized_topic_frames = 0;
         uint64_t skipped_json_encodes = 0;
+        uint64_t skipped_topic_transcodes = 0;
         uint64_t coalesced_graph_frames = 0;
+        uint64_t deferred_graph_frames = 0;
         uint64_t coalesced_clock_frames = 0;
         uint64_t coalesced_topic_frames = 0;
         uint64_t rejected_requests = 0;
         uint64_t expired_requests = 0;
         uint64_t dropped_service_call_events = 0;
+        uint64_t deferred_parameter_updates = 0;
+        uint64_t deferred_service_catalog_updates = 0;
         uint64_t next_frame_sequence = 0;
+        uint64_t clock_reset_barrier = 0;
+        uint64_t topic_frames_discarded_on_rewind = 0;
         std::deque<Frame> data_frames;
         std::list<Frame> latest_frames;
         std::unordered_map<SubscriptionId, std::list<Frame>::iterator>
@@ -136,6 +157,10 @@ private:
         size_t next_initial_frame = 0;
         std::condition_variable ready;
         std::thread sender;
+
+        size_t OutstandingControlBytes() const {
+            return queued_control_bytes + in_flight_control_bytes;
+        }
 
         Frame* DataFront() {
             auto* front = data_frames.empty() ? nullptr : &data_frames.front();
@@ -166,14 +191,18 @@ private:
             return frame;
         }
 
-        void ClearFrames() {
+        void ClearDataFrames() {
             data_frames.clear();
             latest_by_subscription.clear();
             latest_frames.clear();
             pending_clock.reset();
+            queued_data_bytes = 0;
+        }
+
+        void ClearFrames() {
+            ClearDataFrames();
             control_frames.clear();
             initial_frames.reset();
-            queued_data_bytes = 0;
             queued_control_bytes = 0;
             graph_queued = false;
         }
@@ -243,6 +272,7 @@ private:
     std::atomic<bool> running_{false};
     std::string session_id_;
     std::chrono::steady_clock::time_point session_start_;
+    bool track_clock_rewinds_ = false;
 
     mutable std::mutex mutex_;
     ChannelId next_channel_id_ = 1;
@@ -256,8 +286,13 @@ private:
     std::unordered_map<ClientId, ClientInfo*> active_clients_;
     std::unordered_map<ChannelId, std::unordered_map<ClientInfo*, Subscriber>>
         subscribers_;
-    std::unordered_map<ChannelId, std::array<Frame, 2>> retained_topics_;
+    std::unordered_map<ChannelId, std::array<RetainedSample, 2>> retained_topics_;
+    // Slot addresses remain stable until their channel is erased.
+    std::list<RetainedSample*> retained_order_;
     size_t retained_bytes_ = 0;
+    uint64_t retained_sample_evictions_ = 0;
+    std::optional<uint64_t> last_clock_time_;
+    uint64_t clock_generation_ = 0;
     uint64_t demand_revision_ = 0;
     bool topology_changed_ = false;
     std::condition_variable demand_changed_;
@@ -274,9 +309,11 @@ private:
 
     // Call with mutex_ held. Socket I/O runs only in the client's sender.
     void Enqueue(ClientInfo& client, Frame frame);
+    SampleTime SampleClockLocked();
     bool EnqueueTopic(ClientInfo& client, const Subscriber& subscriber,
                       const Frame& sample);
-    void ReplaceRetainedSample(Frame& retained, Frame sample);
+    void DropRetainedSample(RetainedSample& retained);
+    void ReplaceRetainedSample(RetainedSample& retained, Frame sample);
     void EnqueueRequestError(ClientInfo& client, const nlohmann::json& request,
                              const char* message);
     void EnqueueServiceCallEvent(
@@ -294,6 +331,9 @@ private:
     std::shared_ptr<const std::string> GraphSnapshot(
         const ConnectionGraph& graph);
     void DropQueuedGraph(ClientInfo& client);
+    void EnqueueGraph(ClientInfo& client,
+                      const std::shared_ptr<const std::string>& payload,
+                      bool snapshot);
     void DropUnsubscribedFrames(ClientInfo& client);
     bool DropLatestFrame(ClientInfo& client, SubscriptionId id);
     void HandleSubscriptions(ClientInfo& client, const nlohmann::json& request,

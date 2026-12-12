@@ -39,3 +39,10 @@ message BoolResult {
 message Params {
   repeated Param param = 1;
 }
+
+message ParameterEvent {
+  oneof change {
+    Param updated = 1;
+    ParamName removed = 2;
+  }
+}

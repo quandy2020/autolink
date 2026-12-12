@@ -4,8 +4,10 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -18,9 +20,15 @@ namespace tools {
 namespace bridge {
 
 using ClientId = uint64_t;
+enum class PollNoticeKind { ParameterValues, ServiceCatalog };
 struct ControlReply {
     ClientId client;
     std::shared_ptr<const std::string> payload;
+    // Poll notices with a commit callback may be deferred under backpressure.
+    // The control worker invokes it synchronously only after queue admission.
+    std::function<void()> on_enqueued = {};
+    std::shared_ptr<const std::string> follow_up = {};
+    PollNoticeKind kind = PollNoticeKind::ParameterValues;
 };
 
 // FetchAsset runs independently from the stateful control methods.
@@ -31,8 +39,10 @@ public:
     virtual nlohmann::json Handle(
         ClientId client, const nlohmann::json& request, std::string binary,
         std::chrono::steady_clock::time_point deadline,
+        const std::atomic<bool>* cancelled,
         std::string* binary_reply, std::vector<ControlReply>* notices) = 0;
     virtual nlohmann::json FetchAsset(const nlohmann::json& request,
+                                     const std::atomic<bool>& cancelled,
                                      std::string* binary_reply) const = 0;
     virtual void PruneClients(
         const std::unordered_set<ClientId>& connected) = 0;
