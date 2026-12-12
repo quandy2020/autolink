@@ -69,7 +69,7 @@ _autolink_completions() {
       recorder) COMPREPLY=( $(compgen -W "info play record split recover" -- "$cur") ) ;;
       launch) COMPREPLY=( $(compgen -W "start stop list" -- "$cur") ) ;;
       monitor|doctor) COMPREPLY=( $(compgen -W "--help -h" -- "$cur") ) ;;
-      performance) COMPREPLY=( $(compgen -W "-i --interval -n --count --json -o --dump -p --process --help -h" -- "$cur") ) ;;
+      performance) COMPREPLY=( $(compgen -W "-i --interval -n --count -t --top --json -o --dump --png -p --process --dumps --help -h" -- "$cur") ) ;;
       completion) COMPREPLY=( $(compgen -W "bash zsh" -- "$cur") ) ;;
       *) COMPREPLY=() ;;
     esac
@@ -165,9 +165,12 @@ _autolink() {
       _arguments \
         '(-i --interval)'{-i,--interval}'[Sample period in seconds]:seconds:' \
         '(-n --count)'{-n,--count}'[Number of samples]:n:' \
+        '(-t --top)'{-t,--top}'[Hottest processes]:n:' \
         '--json[Print the rolling window as JSON]' \
         '(-o --dump)'{-o,--dump}'[Append JSON lines]:file:_files' \
-        '*'{-p,--process}'[Process name substring]:name:'
+        '--png[Dashboard PNG]:file:_files' \
+        '*'{-p,--process}'[Process name substring]:name:' \
+        '--dumps[Directory of process dumps]:dir:_files'
       ;;
   esac
 }

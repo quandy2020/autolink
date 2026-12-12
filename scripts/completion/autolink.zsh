@@ -68,9 +68,12 @@ _autolink() {
       _arguments \
         '(-i --interval)'{-i,--interval}'[Sample period in seconds]:seconds:' \
         '(-n --count)'{-n,--count}'[Number of samples]:n:' \
+        '(-t --top)'{-t,--top}'[Hottest processes]:n:' \
         '--json[Print the rolling window as JSON]' \
         '(-o --dump)'{-o,--dump}'[Append JSON lines]:file:_files' \
-        '*'{-p,--process}'[Process name substring]:name:'
+        '--png[Dashboard PNG]:file:_files' \
+        '*'{-p,--process}'[Process name substring]:name:' \
+        '--dumps[Directory of process dumps]:dir:_files'
       ;;
   esac
 }

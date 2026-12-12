@@ -43,7 +43,7 @@ _autolink_completions() {
       recorder) COMPREPLY=( $(compgen -W "info play record split recover" -- "$cur") ) ;;
       launch) COMPREPLY=( $(compgen -W "start stop list" -- "$cur") ) ;;
       monitor|doctor) COMPREPLY=( $(compgen -W "--help -h" -- "$cur") ) ;;
-      performance) COMPREPLY=( $(compgen -W "-i --interval -n --count --json -o --dump -p --process --help -h" -- "$cur") ) ;;
+      performance) COMPREPLY=( $(compgen -W "-i --interval -n --count -t --top --json -o --dump --png -p --process --dumps --help -h" -- "$cur") ) ;;
       completion) COMPREPLY=( $(compgen -W "bash zsh" -- "$cur") ) ;;
       *) COMPREPLY=() ;;
     esac

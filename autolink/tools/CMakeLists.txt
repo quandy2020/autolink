@@ -42,8 +42,9 @@ if(AUTOLINK_BUILD_CLI)
     SOURCES main.cpp ${_cli} ${_libs}
     DEPENDENCIES autolink_websocket_bridge)
   set_target_properties(autolink_cli PROPERTIES OUTPUT_NAME autolink)
+  find_package(ZLIB REQUIRED)
   target_link_libraries(autolink_cli PRIVATE
-    pugixml::pugixml nlohmann_json::nlohmann_json)
+    pugixml::pugixml nlohmann_json::nlohmann_json ZLIB::ZLIB)
 
   find_package(Curses REQUIRED)
   if(TARGET Curses::Curses)
