@@ -51,9 +51,6 @@ struct ReaderConfig {  ///< configurations for a Reader
 
     std::string channel_name;       //< channel reads
     proto::QosProfile qos_profile;  //< the qos configuration
-    // Requested by callers that must not drop a burst. The reader still
-    // delivers through ChannelBuffer::Fetch.
-    bool read_fifo = false;
     /**
      * @brief configuration for responding ChannelBuffer.
      * Older messages will dropped if you have no time to handle
