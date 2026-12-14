@@ -24,6 +24,7 @@
 #include "autolink/init.hpp"
 #include "autolink/message/protobuf_factory.hpp"
 #include "autolink/parameter/parameter_server.hpp"
+#include "autolink/parameter/parameter_service_names.hpp"
 #include "gtest/gtest.h"
 
 namespace autolink {
@@ -85,6 +86,47 @@ TEST_F(ParameterClientTest, list_parameter) {
 
     ps_.reset();
     EXPECT_FALSE(pc_->ListParameters(&parameters));
+}
+
+TEST_F(ParameterClientTest, snapshot_version_survives_deletion_and_restart) {
+    const auto get = node_->CreateClient<proto::ParamName, proto::Param>(
+        FixParameterServiceName(node_->Name(), GET_PARAMETER_SERVICE_NAME));
+    const auto list = node_->CreateClient<proto::NodeName, proto::Params>(
+        FixParameterServiceName(node_->Name(), LIST_PARAMETERS_SERVICE_NAME));
+    ASSERT_TRUE(get);
+    ASSERT_TRUE(list);
+    proto::ParamName key;
+    key.set_value("int");
+    proto::NodeName node_name;
+    node_name.set_value(node_->Name());
+
+    ps_->SetParameter(Parameter("int", 1));
+    const auto first = get->SendRequest(key);
+    ASSERT_TRUE(first && first->has_version());
+    EXPECT_NE(first->version().writer_id(), 0u);
+    EXPECT_EQ(first->int_value(), 1);
+
+    ASSERT_TRUE(pc_->SetParameter(Parameter("int", 2)));
+    const auto updated = list->SendRequest(node_name);
+    ASSERT_TRUE(updated && updated->has_version());
+    EXPECT_EQ(updated->version().writer_id(), first->version().writer_id());
+    EXPECT_EQ(updated->version().revision(), first->version().revision() + 1);
+    ASSERT_EQ(updated->param_size(), 1);
+    EXPECT_EQ(updated->param(0).int_value(), 2);
+
+    ps_->UnsetParameter("int");
+    ps_->UnsetParameter("int");
+    const auto missing = get->SendRequest(key);
+    ASSERT_TRUE(missing && missing->has_version());
+    EXPECT_TRUE(missing->name().empty());
+    EXPECT_EQ(missing->version().revision(), updated->version().revision() + 1);
+
+    ps_.reset();
+    ps_ = std::make_unique<ParameterServer>(node_);
+    const auto restarted = list->SendRequest(node_name);
+    ASSERT_TRUE(restarted && restarted->has_version());
+    EXPECT_NE(restarted->version().writer_id(), first->version().writer_id());
+    EXPECT_EQ(restarted->version().revision(), 0u);
 }
 
 }  // namespace autolink

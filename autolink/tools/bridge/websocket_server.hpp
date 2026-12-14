@@ -44,8 +44,8 @@ public:
     // Returns IDs in input order. An oversized description receives ID zero.
     std::vector<ChannelId> AddChannels(std::vector<ChannelWithoutId> channels);
     void RemoveChannels(const std::vector<ChannelId>& channel_ids);
-    void UpdateGraph(ConnectionGraph graph);
-    void SendPendingGraphSnapshots();
+    void UpdateGraph(ConnectionGraph graph, uint64_t demand_epoch);
+    void SendPendingGraphSnapshots(uint64_t demand_epoch);
     struct SampleTime {
         uint64_t timestamp_ns;
         uint64_t clock_generation = 0;
@@ -66,6 +66,7 @@ public:
         size_t active_clients = 0;
         bool graph = false;
         bool graph_snapshot_pending = false;
+        uint64_t graph_epoch = 0;
         bool topology_changed = false;
         uint64_t revision = 0;
     };
@@ -99,8 +100,12 @@ private:
             return subscription.has_value() || kind == FrameKind::Clock;
         }
 
+        static size_t CostForPayload(size_t bytes) {
+            return sizeof(Frame) + bytes + 13;
+        }
+
         size_t Cost() const {
-            return sizeof(Frame) + payload->size() + 13;
+            return CostForPayload(payload->size());
         }
     };
 
@@ -115,8 +120,10 @@ private:
         bool graph_subscribed = false;
         bool graph_initialized = false;
         bool graph_delta = false;
+        bool graph_paged = false;
         bool graph_queued = false;
         bool graph_snapshot_oversized = false;
+        size_t graph_retry_bytes = 0;
         bool service_call_events = false;
         bool closing = false;
         std::shared_ptr<std::atomic<bool>> request_cancelled;
@@ -135,6 +142,7 @@ private:
         uint64_t oversized_topic_frames = 0;
         uint64_t skipped_json_encodes = 0;
         uint64_t skipped_topic_transcodes = 0;
+        uint64_t skipped_transcodes_by_backpressure = 0;
         uint64_t coalesced_graph_frames = 0;
         uint64_t deferred_graph_frames = 0;
         uint64_t coalesced_clock_frames = 0;
@@ -235,16 +243,29 @@ private:
         std::chrono::steady_clock::time_point expires;
     };
     struct RequestQueue {
-        std::unordered_map<ClientId, std::deque<Request>> by_client;
-        // Each client with pending requests has one entry in this FIFO.
+        struct ClientRequests {
+            std::deque<Request> pending;
+            bool executing = false;
+        };
+        std::unordered_map<ClientId, ClientRequests> by_client;
+        // Each idle client with pending requests belongs to one ready queue.
         std::deque<ClientId> ready_clients;
+        std::deque<ClientId> ready_services;
         size_t count = 0;
         size_t bytes = 0;
+        size_t active_count = 0;
+        size_t active_bytes = 0;
         std::condition_variable ready;
+        std::condition_variable service_ready;
 
-        void Clear() {
+        size_t OutstandingBytes() const {
+            return bytes + active_bytes;
+        }
+
+        void ClearPending() {
             by_client.clear();
             ready_clients.clear();
+            ready_services.clear();
             count = 0;
             bytes = 0;
         }
@@ -262,10 +283,14 @@ private:
     RequestQueue control_requests_;
     RequestQueue asset_requests_;
     bool client_cleanup_pending_ = false;
+    bool client_catalog_pending_ = false;
+    bool backend_events_pending_ = false;
     std::condition_variable senders_finished_;
     size_t active_senders_ = 0;
     uint64_t failed_frame_writes_ = 0;
+    uint64_t asset_responses_backpressured_ = 0;
     std::thread control_worker_;
+    std::vector<std::thread> service_workers_;
     std::thread asset_worker_;
     ClientId next_client_id_ = 1;
     mg_context* context_ = nullptr;
@@ -295,11 +320,14 @@ private:
     uint64_t clock_generation_ = 0;
     uint64_t demand_revision_ = 0;
     bool topology_changed_ = false;
+    size_t graph_subscribers_ = 0;
+    uint64_t graph_demand_epoch_ = 0;
     std::condition_variable demand_changed_;
     // Serializes graph generations without holding the data queue mutex.
     std::mutex graph_mutex_;
     ConnectionGraph graph_;
     uint64_t graph_revision_ = 0;
+    uint64_t graph_collected_epoch_ = 0;
     std::shared_ptr<const std::string> graph_snapshot_;
 
     const char* offered_subprotocols_[2] = {};
@@ -308,10 +336,11 @@ private:
     bool OffersSubprotocol(const char* name) const;
 
     // Call with mutex_ held. Socket I/O runs only in the client's sender.
-    void Enqueue(ClientInfo& client, Frame frame);
+    bool Enqueue(ClientInfo& client, Frame frame);
     SampleTime SampleClockLocked();
     bool EnqueueTopic(ClientInfo& client, const Subscriber& subscriber,
                       const Frame& sample);
+    bool CanFitTopicFrame(const ClientInfo& client) const;
     void DropRetainedSample(RetainedSample& retained);
     void ReplaceRetainedSample(RetainedSample& retained, Frame sample);
     void EnqueueRequestError(ClientInfo& client, const nlohmann::json& request,
@@ -330,24 +359,37 @@ private:
     void NotifyDemandChange();
     std::shared_ptr<const std::string> GraphSnapshot(
         const ConnectionGraph& graph);
+    static bool GraphSnapshotReady(const ClientInfo& client);
     void DropQueuedGraph(ClientInfo& client);
     void EnqueueGraph(ClientInfo& client,
                       const std::shared_ptr<const std::string>& payload,
                       bool snapshot);
     void DropUnsubscribedFrames(ClientInfo& client);
+    void UpdatePendingSamples(ClientInfo& client, const Subscriber& subscription,
+                              bool keep_latest);
     bool DropLatestFrame(ClientInfo& client, SubscriptionId id);
     void HandleSubscriptions(ClientInfo& client, const nlohmann::json& request,
                              bool subscribe);
     void HandleGraphSubscription(ClientInfo& client,
                                  const nlohmann::json& request, bool subscribe);
+    bool SendGraphPage(mg_connection* conn, const nlohmann::json& request);
     void BroadcastTextLocked(const std::shared_ptr<const std::string>& payload);
     std::shared_ptr<InitialCatalog> GetInitialCatalogLocked();
     void SendLoop(mg_connection* conn, ClientInfo& client);
-    void RequestLoop(RequestQueue& requests, bool poll_control);
+    void RequestLoop(RequestQueue& requests, bool poll_control,
+                     bool service_worker = false);
     void CancelRequests(RequestQueue& requests, ClientId client);
+    void ActivateNextRequest(RequestQueue& requests, ClientId id,
+                             const RequestQueue::ClientRequests& queue);
+    void FinishRequest(RequestQueue& requests, ClientId id, size_t cost);
+    void SendControlNotices(std::vector<ControlReply> notices);
     void SendReplyLocked(ClientId client,
                          std::shared_ptr<const std::string> message,
                          bool binary = false);
+    void SendAssetReplyLocked(ClientId id, const nlohmann::json& request,
+                              std::shared_ptr<const std::string> message,
+                              bool binary);
+    bool AllowAssetReplyLocked(const ClientInfo& client, size_t cost);
     void QueueRequest(ClientInfo& client, nlohmann::json message,
                       std::string binary, size_t cost);
     bool AcceptConnection(const mg_connection* conn) const;

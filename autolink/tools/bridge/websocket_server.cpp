@@ -25,7 +25,12 @@ namespace {
 using Json = nlohmann::json;
 
 constexpr size_t kControlBufferLimit = 32 * 1024 * 1024;
+// Reserve a maximum-size asset reply plus its framing and queue overhead.
+constexpr size_t kParameterNoticeBufferLimit =
+    kControlBufferLimit - (8 * 1024 * 1024 + 64 * 1024);
 constexpr size_t kCatalogPageTarget = 1024 * 1024;
+constexpr size_t kGraphPageTarget = 1024 * 1024;
+constexpr uint64_t kMaxGraphPageRows = 512;
 // A uint32 channel ID takes at most ten digits and a comma.
 constexpr size_t kRemovalIdsPerPage = (kCatalogPageTarget - 64) / 11;
 constexpr size_t kMaxRetainedSample = 1024 * 1024;
@@ -41,6 +46,7 @@ constexpr uint32_t kMaxRequestQueueMs = 3000;
 constexpr auto kMaxControlPollDefer = std::chrono::milliseconds(100);
 constexpr size_t kAssetRequestsPerClient = 4;
 constexpr size_t kAssetRequestLimit = 16;
+constexpr size_t kAssetResponseNoticeReserve = 2 * kMaxControlRequest;
 constexpr auto kShutdownCloseGrace = std::chrono::milliseconds(250);
 constexpr char kAdvertisementPrefix[] = R"({"op":"advertise","channels":[)";
 constexpr std::string_view kBrowserTokenPrefix = "autolink.auth.";
@@ -273,6 +279,112 @@ Json RequestError(const Json& request, const char* error) {
     return reply;
 }
 
+Json MakeGraphPage(const ConnectionGraph& graph, uint64_t revision,
+                   const Json& request) {
+    const auto section_field = request.find("section");
+    if (section_field == request.end() || !section_field->is_string()) {
+        return RequestError(request, "Expected a connection graph section");
+    }
+    const auto& section = section_field->get_ref<const std::string&>();
+    const std::pair<const char*, const GraphEdges*> sections[] = {
+        {"publishedTopics", &graph.publishers},
+        {"subscribedTopics", &graph.subscribers},
+        {"advertisedServices", &graph.services},
+        {"calledServices", &graph.service_callers},
+    };
+    const GraphEdges* edges = nullptr;
+    for (const auto& [name, entries] : sections) {
+        if (name == section) {
+            edges = entries;
+            break;
+        }
+    }
+    if (!edges && section != "nodes") {
+        return RequestError(request, "Unknown connection graph section");
+    }
+
+    const auto page_revision = request.find("revision");
+    const auto after = request.find("after");
+    const bool continued = after != request.end();
+    if ((page_revision != request.end() && !page_revision->is_number_unsigned()) ||
+        (continued && page_revision == request.end())) {
+        return RequestError(request, "Expected the connection graph revision");
+    }
+    if (page_revision != request.end() &&
+        page_revision->get<uint64_t>() != revision) {
+        return RequestError(request, "Connection graph revision changed. Restart pagination.");
+    }
+    if (continued &&
+        (!after->is_array() || after->size() != (edges ? 2 : 1) ||
+         !std::all_of(after->begin(), after->end(),
+                      [](const Json& item) { return item.is_string(); }))) {
+        return RequestError(request, "Invalid connection graph cursor");
+    }
+    const auto limit_field = request.find("limit");
+    if (limit_field != request.end() &&
+        (!limit_field->is_number_unsigned() ||
+         limit_field->get<uint64_t>() == 0 ||
+         limit_field->get<uint64_t>() > kMaxGraphPageRows)) {
+        return RequestError(request, "Invalid connection graph page limit");
+    }
+    const auto limit = limit_field == request.end()
+                           ? kMaxGraphPageRows : limit_field->get<uint64_t>();
+    Json reply{{"op", "connectionGraphPage"},
+               {"revision", revision},
+               {"section", section},
+               {"rows", Json::array()}};
+    CorrelateReply(request, &reply);
+    const auto encoded_size = [](const Json& value) {
+        return value.dump(-1, ' ', false, Json::error_handler_t::replace).size();
+    };
+    size_t bytes = encoded_size(reply) + 32;
+    auto& rows = reply["rows"];
+    Json last;
+    bool has_more = false;
+    const auto append = [&](Json row) {
+        const auto cost = encoded_size(row) + 1;
+        if (rows.size() == limit || bytes + 2 * cost > kGraphPageTarget) {
+            has_more = true;
+            return false;
+        }
+        bytes += cost;
+        last = row;
+        rows.push_back(std::move(row));
+        return true;
+    };
+    if (edges) {
+        const std::string cursor = continued ? (*after)[0].get<std::string>() : "";
+        const auto first = continued ? edges->lower_bound(cursor) : edges->begin();
+        for (auto edge = first; edge != edges->end() && !has_more; ++edge) {
+            const auto& [name, nodes] = *edge;
+            auto node = continued && name == cursor
+                            ? nodes.upper_bound((*after)[1].get_ref<const std::string&>())
+                            : nodes.begin();
+            for (; node != nodes.end(); ++node) {
+                if (!append(Json::array({name, *node}))) {
+                    break;
+                }
+            }
+        }
+    } else {
+        auto node = continued
+                        ? graph.nodes.upper_bound((*after)[0].get_ref<const std::string&>())
+                        : graph.nodes.begin();
+        for (; node != graph.nodes.end(); ++node) {
+            if (!append(Json::array({*node}))) {
+                break;
+            }
+        }
+    }
+    if (has_more) {
+        if (rows.empty()) {
+            return RequestError(request, "Connection graph row exceeds the page budget");
+        }
+        reply["nextAfter"] = std::move(last);
+    }
+    return reply;
+}
+
 bool ReadId(const Json& value, uint32_t* id) {
     if (!value.is_number_unsigned()) {
         return false;
@@ -319,6 +431,11 @@ bool WebSocketServer::Start() {
     }
     if (options_.max_clients > options_.num_threads) {
         LOG(ERROR) << "WebSocket client limit exceeds the worker thread count";
+        return false;
+    }
+    if (options_.service_threads == 0 ||
+        options_.service_threads > BridgeOptions::kMaxServiceThreads) {
+        LOG(ERROR) << "Invalid bridge service thread count";
         return false;
     }
     if (options_.send_timeout_ms < BridgeOptions::kMinSendTimeoutMs ||
@@ -442,8 +559,23 @@ bool WebSocketServer::Start() {
     running_ = true;
     if (backend_) {
         try {
+            backend_->SetEventWakeup([this] {
+                std::lock_guard<std::mutex> lock(mutex_);
+                backend_events_pending_ = true;
+                control_requests_.ready.notify_one();
+            });
             control_worker_ =
                 std::thread([this] { RequestLoop(control_requests_, true); });
+            if (!options_.call_service_whitelist.empty()) {
+                const auto clients = options_.max_clients != 0
+                                         ? options_.max_clients : options_.num_threads;
+                const auto workers = std::min(options_.service_threads, clients);
+                service_workers_.reserve(workers);
+                for (unsigned i = 0; i < workers; ++i) {
+                    service_workers_.emplace_back(
+                        [this] { RequestLoop(control_requests_, false, true); });
+                }
+            }
             if (!options_.asset_root.empty()) {
                 asset_worker_ =
                     std::thread([this] { RequestLoop(asset_requests_, false); });
@@ -469,9 +601,10 @@ void WebSocketServer::Stop() {
         std::unique_lock<std::mutex> lock(mutex_);
         demand_changed_.notify_all();
         control_requests_.ready.notify_one();
+        control_requests_.service_ready.notify_all();
         asset_requests_.ready.notify_one();
-        control_requests_.Clear();
-        asset_requests_.Clear();
+        control_requests_.ClearPending();
+        asset_requests_.ClearPending();
         while (!retained_order_.empty()) {
             DropRetainedSample(*retained_order_.front());
         }
@@ -487,6 +620,10 @@ void WebSocketServer::Stop() {
     if (control_worker_.joinable()) {
         control_worker_.join();
     }
+    for (auto& worker : service_workers_) {
+        worker.join();
+    }
+    service_workers_.clear();
     if (asset_worker_.joinable()) {
         asset_worker_.join();
     }
@@ -494,13 +631,16 @@ void WebSocketServer::Stop() {
     mg_stop(context_);
     context_ = nullptr;
     // Destroy connection-owned Autolink writers while runtime is still alive.
+    if (backend_) {
+        backend_->SetEventWakeup({});
+    }
     backend_.reset();
     mg_exit_library();
 }
 
-void WebSocketServer::Enqueue(ClientInfo& client, Frame frame) {
+bool WebSocketServer::Enqueue(ClientInfo& client, Frame frame) {
     if (client.closing) {
-        return;
+        return false;
     }
     const auto cost = frame.Cost();
     frame.enqueue_sequence = client.next_frame_sequence++;
@@ -519,7 +659,7 @@ void WebSocketServer::Enqueue(ClientInfo& client, Frame frame) {
             (is_clock && cost > limit - client.queued_data_bytes)) {
             ++client.dropped_data;
             client.dropped_data_bytes += cost;
-            return;
+            return false;
         }
         if (frame.kind == FrameKind::LatestTopic &&
             DropLatestFrame(client, *frame.subscription)) {
@@ -546,7 +686,7 @@ void WebSocketServer::Enqueue(ClientInfo& client, Frame frame) {
             // Losing control frames could desynchronize the client.
             client.close_payload = CloseStatus(1009);
             MarkClientClosing(client);
-            return;
+            return false;
         }
         if (frame.kind == FrameKind::Graph) {
             DCHECK(!client.graph_queued);
@@ -556,6 +696,7 @@ void WebSocketServer::Enqueue(ClientInfo& client, Frame frame) {
         client.queued_control_bytes += cost;
     }
     client.ready.notify_one();
+    return true;
 }
 
 void WebSocketServer::MarkClientClosing(ClientInfo& client) {
@@ -568,6 +709,9 @@ void WebSocketServer::MarkClientClosing(ClientInfo& client) {
     }
     active_clients_.erase(client.id);
     if (client.graph_subscribed) {
+        DCHECK_GT(graph_subscribers_, 0u);
+        --graph_subscribers_;
+        client.graph_subscribed = false;
         NotifyDemandChange();
     }
     client.ClearFrames();
@@ -589,13 +733,16 @@ void WebSocketServer::CancelRequests(RequestQueue& requests, ClientId client) {
     if (pending == requests.by_client.end()) {
         return;
     }
-    requests.count -= pending->second.size();
-    for (const auto& request : pending->second) {
+    requests.count -= pending->second.pending.size();
+    for (const auto& request : pending->second.pending) {
         requests.bytes -= request.cost;
     }
     requests.by_client.erase(pending);
     auto& ready = requests.ready_clients;
     ready.erase(std::remove(ready.begin(), ready.end(), client), ready.end());
+    auto& services = requests.ready_services;
+    services.erase(std::remove(services.begin(), services.end(), client),
+                   services.end());
 }
 
 void WebSocketServer::BroadcastTextLocked(
@@ -749,26 +896,27 @@ void WebSocketServer::UpdateReaderStatus(ChannelId id, ReaderQos qos,
     }
 }
 
-void WebSocketServer::UpdateGraph(ConnectionGraph graph) {
+void WebSocketServer::UpdateGraph(ConnectionGraph graph, uint64_t demand_epoch) {
     std::lock_guard<std::mutex> graph_lock(graph_mutex_);
     const bool changed = graph.nodes != graph_.nodes ||
                          graph.publishers != graph_.publishers ||
                          graph.subscribers != graph_.subscribers ||
                          graph.services != graph_.services ||
                          graph.service_callers != graph_.service_callers;
-    if (changed) {
-        ++graph_revision_;
-        graph_snapshot_.reset();
-    }
+    const auto revision = graph_revision_ + (changed ? 1 : 0);
     bool needs_snapshot = false;
     bool needs_full = false;
     bool needs_delta = false;
     std::unique_lock<std::mutex> lock(mutex_);
+    if (!graph_subscribers_ || demand_epoch != graph_demand_epoch_) {
+        return;
+    }
     for (const auto& [_, client] : clients_) {
-        if (client->graph_subscribed && !client->closing) {
+        if (client->graph_subscribed && !client->graph_paged && !client->closing) {
             if (changed) {
                 client->graph_snapshot_oversized = false;
-            } else if (client->graph_snapshot_oversized) {
+                client->graph_retry_bytes = 0;
+            } else if (!GraphSnapshotReady(*client)) {
                 continue;
             }
             if (!client->graph_initialized ||
@@ -787,27 +935,33 @@ void WebSocketServer::UpdateGraph(ConnectionGraph graph) {
     std::shared_ptr<const std::string> update;
     std::shared_ptr<const std::string> delta_update;
     if (needs_snapshot) {
-        snapshot = GraphSnapshot(graph);
+        snapshot = !changed && graph_snapshot_
+                       ? graph_snapshot_
+                       : std::make_shared<const std::string>(
+                             GraphMessage(graph, revision).dump());
     }
     if (needs_full) {
         update = std::make_shared<const std::string>(
-            GraphMessage(graph, graph_revision_, graph_).dump());
+            GraphMessage(graph, revision, graph_).dump());
     }
     if (needs_delta) {
         delta_update = std::make_shared<const std::string>(
-            GraphMessage(graph, graph_revision_, graph_, true).dump());
+            GraphMessage(graph, revision, graph_, true).dump());
     }
 
     lock.lock();
+    if (!graph_subscribers_ || demand_epoch != graph_demand_epoch_) {
+        return;
+    }
     for (auto& [_, client] : clients_) {
-        if (!client->graph_subscribed || client->closing ||
+        if (!client->graph_subscribed || client->graph_paged || client->closing ||
             client->graph_snapshot_oversized) {
             continue;
         }
         // New subscriptions during serialization can start with the next
         // snapshot.
         if (!client->graph_initialized || (changed && client->graph_queued)) {
-            if (snapshot) {
+            if (snapshot && (changed || GraphSnapshotReady(*client))) {
                 if (client->graph_queued) {
                     DropQueuedGraph(*client);
                     ++client->coalesced_graph_frames;
@@ -825,6 +979,11 @@ void WebSocketServer::UpdateGraph(ConnectionGraph graph) {
     }
     lock.unlock();
     graph_ = std::move(graph);
+    graph_collected_epoch_ = demand_epoch;
+    graph_revision_ = revision;
+    if (snapshot || changed) {
+        graph_snapshot_ = std::move(snapshot);
+    }
 }
 
 void WebSocketServer::DropQueuedGraph(ClientInfo& client) {
@@ -851,14 +1010,23 @@ void WebSocketServer::EnqueueGraph(
     if (frame.Cost() <= available) {
         Enqueue(client, std::move(frame));
         client.graph_initialized = true;
+        client.graph_retry_bytes = 0;
         return;
     }
 
     // Missing any graph revision invalidates the client's delta base.
     client.graph_initialized = false;
     ++client.deferred_graph_frames;
+    // A failed delta can be larger than its replacement snapshot. Once there
+    // is room to try a snapshot, measure and keep its actual cost.
+    client.graph_retry_bytes =
+        snapshot ? std::min(frame.Cost(), kControlBufferLimit) : 1;
+    if (!snapshot && GraphSnapshotReady(client)) {
+        NotifyDemandChange();
+    }
     if (snapshot && frame.Cost() > kControlBufferLimit) {
         client.graph_snapshot_oversized = true;
+        client.graph_retry_bytes = 0;
         static const auto status = std::make_shared<const std::string>(
             R"({"op":"status","level":2,"message":"Connection graph snapshot exceeds the control frame budget"})");
         Frame warning{status, std::nullopt};
@@ -866,6 +1034,13 @@ void WebSocketServer::EnqueueGraph(
             Enqueue(client, std::move(warning));
         }
     }
+}
+
+bool WebSocketServer::GraphSnapshotReady(const ClientInfo& client) {
+    return !client.closing && client.graph_subscribed && !client.graph_paged &&
+           !client.graph_initialized && !client.graph_snapshot_oversized &&
+           client.OutstandingControlBytes() <=
+               kControlBufferLimit - client.graph_retry_bytes;
 }
 
 std::shared_ptr<const std::string> WebSocketServer::GraphSnapshot(
@@ -877,13 +1052,18 @@ std::shared_ptr<const std::string> WebSocketServer::GraphSnapshot(
     return graph_snapshot_;
 }
 
-void WebSocketServer::SendPendingGraphSnapshots() {
+void WebSocketServer::SendPendingGraphSnapshots(uint64_t demand_epoch) {
     std::lock_guard<std::mutex> graph_lock(graph_mutex_);
+    if (demand_epoch != graph_collected_epoch_) {
+        return;
+    }
     auto snapshot = GraphSnapshot(graph_);
     std::lock_guard<std::mutex> lock(mutex_);
+    if (demand_epoch != graph_demand_epoch_) {
+        return;
+    }
     for (auto& [_, client] : clients_) {
-        if (!client->closing && client->graph_subscribed &&
-            !client->graph_initialized && !client->graph_snapshot_oversized) {
+        if (GraphSnapshotReady(*client)) {
             EnqueueGraph(*client, snapshot, true);
         }
     }
@@ -902,10 +1082,11 @@ void WebSocketServer::DropRetainedSample(RetainedSample& retained) {
 void WebSocketServer::ReplaceRetainedSample(RetainedSample& retained,
                                             Frame sample) {
     DropRetainedSample(retained);
-    if (sample.payload->size() > kMaxRetainedSample) {
+    const auto cost = sample.Cost();
+    if (sample.payload->size() > kMaxRetainedSample ||
+        cost > options_.send_buffer_limit) {
         return;
     }
-    const auto cost = sample.Cost();
     DCHECK_LE(cost, kRetainedBufferLimit);
     while (cost > kRetainedBufferLimit - retained_bytes_) {
         DCHECK(!retained_order_.empty());
@@ -929,8 +1110,13 @@ bool WebSocketServer::EnqueueTopic(ClientInfo& client,
                 subscriber.latest_only ? FrameKind::LatestTopic
                                        : FrameKind::Text};
     frame.requires_controls_before = subscriber.requires_controls_before;
-    Enqueue(client, std::move(frame));
-    return true;
+    return Enqueue(client, std::move(frame));
+}
+
+bool WebSocketServer::CanFitTopicFrame(const ClientInfo& client) const {
+    // Queued samples can be evicted. The active write still owns its budget.
+    return options_.send_buffer_limit - client.in_flight_data_bytes >=
+           Frame::CostForPayload(0);
 }
 
 bool WebSocketServer::ShouldTranscode(ChannelId channel_id) {
@@ -946,20 +1132,27 @@ bool WebSocketServer::ShouldTranscode(ChannelId channel_id) {
         return false;
     }
     std::optional<std::chrono::steady_clock::time_point> now;
-    for (const auto& [_, subscriber] : listeners->second) {
+    const auto eligible = [&](const Subscriber& subscriber) {
         if (subscriber.interval.count() == 0) {
             return true;
         }
         if (!now) {
             now = std::chrono::steady_clock::now();
         }
-        if (*now >= subscriber.next_delivery) {
+        return *now >= subscriber.next_delivery;
+    };
+    for (const auto& [client, subscriber] : listeners->second) {
+        if (eligible(subscriber) && CanFitTopicFrame(*client)) {
             return true;
         }
     }
-    for (const auto& [client, _] : listeners->second) {
-        ++client->rate_limited_topic_frames;
-        ++client->skipped_topic_transcodes;
+    for (const auto& [client, subscriber] : listeners->second) {
+        if (eligible(subscriber)) {
+            ++client->skipped_transcodes_by_backpressure;
+        } else {
+            ++client->rate_limited_topic_frames;
+            ++client->skipped_topic_transcodes;
+        }
     }
     return false;
 }
@@ -1002,7 +1195,7 @@ bool WebSocketServer::BroadcastMessage(
         }
         const bool eligible = !rate_limited || *now >= subscription.next_delivery;
         if (protobuf_alternative && !subscription.protobuf_alternative) {
-            json_ready |= eligible;
+            json_ready |= eligible && CanFitTopicFrame(*client);
             continue;
         }
         if (!eligible) {
@@ -1016,9 +1209,15 @@ bool WebSocketServer::BroadcastMessage(
     // The JSON send rechecks demand when encoding goes ahead.
     if (protobuf_alternative && !json_ready) {
         for (const auto& [client, subscription] : listeners->second) {
-            if (!subscription.protobuf_alternative) {
+            if (subscription.protobuf_alternative) {
+                continue;
+            }
+            if (subscription.interval.count() != 0 &&
+                *now < subscription.next_delivery) {
                 ++client->rate_limited_topic_frames;
                 ++client->skipped_json_encodes;
+            } else {
+                ++client->skipped_transcodes_by_backpressure;
             }
         }
     }
@@ -1093,10 +1292,10 @@ WebSocketServer::Demand WebSocketServer::TakeDemand() {
     for (const auto& [_, client] : clients_) {
         if (!client->closing && client->graph_subscribed) {
             demand.graph = true;
-            demand.graph_snapshot_pending |=
-                !client->graph_initialized && !client->graph_snapshot_oversized;
+            demand.graph_snapshot_pending |= GraphSnapshotReady(*client);
         }
     }
+    demand.graph_epoch = graph_demand_epoch_;
     demand.revision = demand_revision_;
     demand.topology_changed = topology_changed_;
     topology_changed_ = false;
@@ -1126,8 +1325,14 @@ void WebSocketServer::SendLoop(mg_connection* conn, ClientInfo& client) {
         std::unique_lock<std::mutex> lock(mutex_);
         // Release the previous frame's budget on the next pass through the
         // queue lock.
+        const bool graph_waited_for_space =
+            client.in_flight_control_bytes && client.graph_retry_bytes &&
+            !GraphSnapshotReady(client);
         client.in_flight_data_bytes = 0;
         client.in_flight_control_bytes = 0;
+        if (graph_waited_for_space && GraphSnapshotReady(client)) {
+            NotifyDemandChange();
+        }
         if (sent_topic_bytes != 0) {
             ++client.sent_topic_frames;
             client.sent_topic_bytes += sent_topic_bytes;
@@ -1237,7 +1442,7 @@ WebSocketServer::GetInitialCatalogLocked() {
     auto catalog = std::make_shared<InitialCatalog>();
     auto capabilities = Json::array(
         {"diagnostics", "subscriptionRateLimit", "subscriptionLatestOnly",
-         "subscriptionMaxPayload"});
+         "subscriptionMaxPayload", "subscriptionUpdateLimits"});
     auto encodings = Json::array({"protobuf", "json"});
     if (options_.encoding == "json") {
         capabilities.push_back("subscriptionProtobuf");
@@ -1250,6 +1455,7 @@ WebSocketServer::GetInitialCatalogLocked() {
         capabilities.push_back("connectionGraphDelta");
         capabilities.push_back("connectionGraphResync");
         capabilities.push_back("connectionGraphServiceCallers");
+        capabilities.push_back("connectionGraphPages");
     }
     if (options_.publish_time) {
         capabilities.push_back("time");
@@ -1290,6 +1496,8 @@ WebSocketServer::GetInitialCatalogLocked() {
         capabilities.push_back("assets");
         capabilities.push_back("assetRanges");
         capabilities.push_back("assetVersions");
+        capabilities.push_back("assetMetadata");
+        capabilities.push_back("assetResponseBackpressure");
     }
     auto info = Json{{"op", "serverInfo"},
                      {"name", options_.server_name},
@@ -1356,6 +1564,10 @@ void WebSocketServer::OnReady(mg_connection* conn) {
         }
     });
     ++active_senders_;
+    if (backend_ && !options_.call_service_whitelist.empty()) {
+        client_catalog_pending_ = true;
+        control_requests_.ready.notify_one();
+    }
 }
 
 void WebSocketServer::OnClose(const mg_connection* conn) {
@@ -1565,6 +1777,9 @@ bool WebSocketServer::OnMessage(mg_connection* conn, int opcode,
     }
     value.erase("binary");
     value.erase("binaryPublication");
+    if (value.contains("op") && value["op"] == "getConnectionGraph") {
+        return SendGraphPage(conn, value);
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = clients_.find(conn);
     if (it == clients_.end() || it->second->closing) {
@@ -1626,6 +1841,8 @@ bool WebSocketServer::OnMessage(mg_connection* conn, int opcode,
             {"topicFramesOversized", client.oversized_topic_frames},
             {"jsonEncodesSkippedByRateLimit", client.skipped_json_encodes},
             {"topicTranscodesSkippedByRateLimit", client.skipped_topic_transcodes},
+            {"topicTranscodesSkippedByBackpressure",
+             client.skipped_transcodes_by_backpressure},
             {"retainedTopics", retained_topics_.size()},
             {"retainedTopicBytes", retained_bytes_},
             {"retainedSampleEvictions", retained_sample_evictions_},
@@ -1644,17 +1861,27 @@ bool WebSocketServer::OnMessage(mg_connection* conn, int opcode,
             {"queuedControlFrames", client.control_frames.size()},
             {"graphFramesCoalesced", client.coalesced_graph_frames},
             {"graphFramesDeferred", client.deferred_graph_frames},
+            {"graphRetryBytes", client.graph_retry_bytes},
             {"graphSnapshotOversized", client.graph_snapshot_oversized},
             {"controlRequestsRejected", client.rejected_requests},
             {"controlRequestsExpired", client.expired_requests},
             {"serviceCallEventsDropped", client.dropped_service_call_events},
             {"parameterUpdatesDeferred", client.deferred_parameter_updates},
+            {"parameterEventsDropped",
+             backend_ ? backend_->DroppedParameterEvents() : 0},
             {"serviceCatalogUpdatesDeferred",
              client.deferred_service_catalog_updates},
+            {"serviceCatalogTopologyRefreshes",
+             backend_ ? backend_->ServiceTopologyRefreshes() : 0},
             {"pendingControlRequests", control_requests_.count},
             {"pendingControlBytes", control_requests_.bytes},
+            {"activeControlRequests", control_requests_.active_count},
+            {"activeControlRequestBytes", control_requests_.active_bytes},
             {"pendingAssetRequests", asset_requests_.count},
-            {"pendingAssetBytes", asset_requests_.bytes}};
+            {"pendingAssetBytes", asset_requests_.bytes},
+            {"activeAssetRequests", asset_requests_.active_count},
+            {"activeAssetRequestBytes", asset_requests_.active_bytes},
+            {"assetResponsesBackpressured", asset_responses_backpressured_}};
         CorrelateReply(value, &reply);
         SendReplyLocked(client.id,
                         std::make_shared<const std::string>(reply.dump()));
@@ -1688,6 +1915,7 @@ void WebSocketServer::HandleGraphSubscription(ClientInfo& client,
                                               bool subscribe) {
     const auto delta = request.find("delta");
     const auto resync = request.find("resync");
+    const auto paged = request.find("paged");
     Json reply;
     if (!options_.connection_graph) {
         reply = RequestError(request, "Connection graph is disabled");
@@ -1695,16 +1923,33 @@ void WebSocketServer::HandleGraphSubscription(ClientInfo& client,
         reply = RequestError(request, "Expected a boolean graph delta mode");
     } else if (subscribe && resync != request.end() && !resync->is_boolean()) {
         reply = RequestError(request, "Expected a boolean graph resync flag");
+    } else if (subscribe && paged != request.end() && !paged->is_boolean()) {
+        reply = RequestError(request, "Expected a boolean graph paging flag");
+    } else if (subscribe && request.value("paged", false) &&
+               request.value("delta", false)) {
+        reply = RequestError(request, "Paged graph subscriptions use snapshot requests");
     } else {
         const bool use_delta = subscribe && request.value("delta", false);
+        const bool use_paging = subscribe && request.value("paged", false);
         const bool need_snapshot = subscribe && request.value("resync", false);
         if (client.graph_subscribed != subscribe ||
-            client.graph_delta != use_delta || need_snapshot) {
+            client.graph_delta != use_delta ||
+            client.graph_paged != use_paging || need_snapshot) {
             DropQueuedGraph(client);
+            if (subscribe && !client.graph_subscribed) {
+                if (graph_subscribers_++ == 0) {
+                    ++graph_demand_epoch_;
+                }
+            } else if (!subscribe && client.graph_subscribed) {
+                DCHECK_GT(graph_subscribers_, 0u);
+                --graph_subscribers_;
+            }
             client.graph_subscribed = subscribe;
             client.graph_delta = use_delta;
+            client.graph_paged = use_paging;
             client.graph_initialized = false;
             client.graph_snapshot_oversized = false;
+            client.graph_retry_bytes = 0;
             NotifyDemandChange();
         }
         if (!request.contains("id")) {
@@ -1713,10 +1958,50 @@ void WebSocketServer::HandleGraphSubscription(ClientInfo& client,
         reply = {{"op", "connectionGraphSubscription"},
                  {"subscribed", subscribe},
                  {"delta", use_delta}};
+        if (use_paging) {
+            reply["paged"] = true;
+        }
         CorrelateReply(request, &reply);
     }
     Enqueue(client, {std::make_shared<const std::string>(reply.dump()),
                      std::nullopt, 0});
+}
+
+bool WebSocketServer::SendGraphPage(mg_connection* conn, const Json& request) {
+    ClientId id;
+    uint64_t demand_epoch;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto client = clients_.find(conn);
+        if (client == clients_.end() || client->second->closing) {
+            return false;
+        }
+        id = client->second->id;
+        if (!options_.connection_graph || !client->second->graph_subscribed) {
+            auto error = RequestError(
+                request, "Subscribe to the connection graph before reading pages");
+            SendReplyLocked(id, std::make_shared<const std::string>(error.dump()));
+            return true;
+        }
+        demand_epoch = graph_demand_epoch_;
+    }
+    Json page;
+    {
+        std::lock_guard<std::mutex> lock(graph_mutex_);
+        page = graph_collected_epoch_ == demand_epoch
+                   ? MakeGraphPage(graph_, graph_revision_, request)
+                   : RequestError(request, "Connection graph snapshot is pending");
+    }
+    auto payload = std::make_shared<const std::string>(
+        page.dump(-1, ' ', false, Json::error_handler_t::replace));
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (demand_epoch != graph_demand_epoch_) {
+        const auto pending =
+            RequestError(request, "Connection graph snapshot is pending");
+        payload = std::make_shared<const std::string>(pending.dump());
+    }
+    SendReplyLocked(id, std::move(payload));
+    return true;
 }
 
 void WebSocketServer::DropUnsubscribedFrames(ClientInfo& client) {
@@ -1755,6 +2040,58 @@ bool WebSocketServer::DropLatestFrame(ClientInfo& client, SubscriptionId id) {
     return true;
 }
 
+void WebSocketServer::UpdatePendingSamples(
+    ClientInfo& client, const Subscriber& subscription, bool keep_latest) {
+    std::optional<Frame> newest;
+    const auto remove = [&](const Frame& frame) {
+        if (frame.subscription != subscription.id) {
+            return false;
+        }
+        if (subscription.max_payload_bytes &&
+            frame.payload->size() > subscription.max_payload_bytes) {
+            ++client.oversized_topic_frames;
+            return true;
+        }
+        if (!keep_latest) {
+            return false;
+        }
+        if (!newest || frame.enqueue_sequence > newest->enqueue_sequence) {
+            newest = frame;
+        }
+        ++client.coalesced_topic_frames;
+        return true;
+    };
+    const auto current = client.latest_by_subscription.find(subscription.id);
+    if (current != client.latest_by_subscription.end() && remove(*current->second)) {
+        DropLatestFrame(client, subscription.id);
+    }
+    auto& frames = client.data_frames;
+    const auto keep = std::remove_if(
+        frames.begin(), frames.end(), [&](const Frame& frame) {
+            if (!remove(frame)) {
+                return false;
+            }
+            client.queued_data_bytes -= frame.Cost();
+            return true;
+        });
+    frames.erase(keep, frames.end());
+    if (newest) {
+        newest->kind = FrameKind::LatestTopic;
+        newest->requires_controls_before =
+            std::max(newest->requires_controls_before,
+                     subscription.requires_controls_before);
+        const auto position = std::find_if(
+            client.latest_frames.begin(), client.latest_frames.end(),
+            [&](const Frame& frame) {
+                return frame.enqueue_sequence > newest->enqueue_sequence;
+            });
+        const auto kept = client.latest_frames.insert(position, std::move(*newest));
+        client.latest_by_subscription.emplace(subscription.id, kept);
+        client.queued_data_bytes += kept->Cost();
+        --client.coalesced_topic_frames;
+    }
+}
+
 const char* WebSocketServer::AddSubscription(
     ClientInfo& client, ChannelId channel, SubscriptionId id,
     const SubscriptionOptions& options) {
@@ -1770,9 +2107,12 @@ const char* WebSocketServer::AddSubscription(
                 !subscription.protobuf_alternative) {
                 return "Unsubscribe before changing the subscription encoding";
             }
-            if (options.max_payload_bytes &&
-                *options.max_payload_bytes != subscription.max_payload_bytes) {
-                return "Unsubscribe before changing the subscription payload limit";
+            bool limit_reduced = false;
+            if (options.max_payload_bytes) {
+                const auto previous = subscription.max_payload_bytes;
+                subscription.max_payload_bytes = *options.max_payload_bytes;
+                limit_reduced = subscription.max_payload_bytes &&
+                                (!previous || subscription.max_payload_bytes < previous);
             }
             if (options.interval &&
                 *options.interval != subscription.interval) {
@@ -1780,20 +2120,16 @@ const char* WebSocketServer::AddSubscription(
                 subscription.next_delivery =
                     std::chrono::steady_clock::time_point::min();
             }
-            if (options.latest_only &&
-                *options.latest_only != subscription.latest_only) {
-                if (*options.latest_only) {
-                    DropLatestFrame(client, id);
-                    auto& frames = client.data_frames;
-                    const auto keep = std::remove_if(
-                        frames.begin(), frames.end(), [&](const Frame& frame) {
-                            if (frame.subscription != id) return false;
-                            client.queued_data_bytes -= frame.Cost();
-                            return true;
-                        });
-                    frames.erase(keep, frames.end());
-                }
+            const bool switched_to_latest =
+                options.latest_only.value_or(false) && !subscription.latest_only;
+            if (options.latest_only) {
                 subscription.latest_only = *options.latest_only;
+            }
+            subscription.requires_controls_before =
+                std::max(subscription.requires_controls_before,
+                         options.requires_controls_before);
+            if (limit_reduced || switched_to_latest) {
+                UpdatePendingSamples(client, subscription, switched_to_latest);
             }
             return nullptr;
         }
@@ -1882,7 +2218,7 @@ void WebSocketServer::HandleSubscriptions(ClientInfo& client,
                        (*encoding != "protobuf" ||
                         !protobuf_alternatives_.count(channel))) {
                 error = "Requested encoding is unavailable for this channel";
-            } else if (limit != entry.end() &&
+            } else if (limit != entry.end() && !limit->is_null() &&
                        (!ReadId(*limit, &limit_bytes) || limit_bytes == 0)) {
                 error = "Invalid subscription payload limit";
             } else {
@@ -1985,8 +2321,9 @@ void WebSocketServer::QueueRequest(ClientInfo& client, nlohmann::json message,
     const auto per_client = asset ? kAssetRequestsPerClient : 8;
     const auto total = asset ? kAssetRequestLimit : 64;
     if ((pending != requests.by_client.end() &&
-         pending->second.size() >= per_client) ||
-        requests.count >= total || cost > kRequestBufferLimit - requests.bytes) {
+         pending->second.pending.size() >= per_client) ||
+        requests.count >= total ||
+        cost > kRequestBufferLimit - requests.OutstandingBytes()) {
         ++client.rejected_requests;
         EnqueueRequestError(client, message, "Bridge request queue is full");
         EnqueueServiceCallEvent(client, message, "queueRejected", queued,
@@ -1994,15 +2331,48 @@ void WebSocketServer::QueueRequest(ClientInfo& client, nlohmann::json message,
         return;
     }
     auto& queue = requests.by_client[client.id];
-    if (queue.empty()) {
-        requests.ready_clients.push_back(client.id);
-    }
-    queue.push_back(
+    const bool activate = queue.pending.empty() && !queue.executing;
+    queue.pending.push_back(
         {std::move(message), std::move(binary), cost, queued,
          queued + std::chrono::milliseconds(queue_ms)});
     ++requests.count;
     requests.bytes += cost;
-    requests.ready.notify_one();
+    if (activate) {
+        ActivateNextRequest(requests, client.id, queue);
+    }
+}
+
+void WebSocketServer::ActivateNextRequest(
+    RequestQueue& requests, ClientId id, const RequestQueue::ClientRequests& queue) {
+    const bool service = &requests == &control_requests_ &&
+                         !options_.call_service_whitelist.empty() &&
+                         queue.pending.front().message.at("op") == "callService";
+    if (service) {
+        requests.ready_services.push_back(id);
+        requests.service_ready.notify_one();
+    } else {
+        requests.ready_clients.push_back(id);
+        requests.ready.notify_one();
+    }
+}
+
+void WebSocketServer::FinishRequest(RequestQueue& requests, ClientId id,
+                                    size_t cost) {
+    DCHECK_GT(requests.active_count, 0);
+    DCHECK_GE(requests.active_bytes, cost);
+    --requests.active_count;
+    requests.active_bytes -= cost;
+    const auto entry = requests.by_client.find(id);
+    if (entry == requests.by_client.end()) {
+        return;
+    }
+    auto& queue = entry->second;
+    if (queue.pending.empty()) {
+        requests.by_client.erase(entry);
+        return;
+    }
+    queue.executing = false;
+    ActivateNextRequest(requests, id, queue);
 }
 
 void WebSocketServer::EnqueueRequestError(ClientInfo& client,
@@ -2028,6 +2398,34 @@ void WebSocketServer::SendReplyLocked(
                 {std::move(message), std::nullopt, 0,
                  binary ? FrameKind::BinaryControl : FrameKind::Text});
     }
+}
+
+void WebSocketServer::SendAssetReplyLocked(
+    ClientId id, const Json& request, std::shared_ptr<const std::string> message,
+    bool binary) {
+    const auto target = active_clients_.find(id);
+    if (target == active_clients_.end()) {
+        return;
+    }
+    auto& client = *target->second;
+    Frame frame{std::move(message), std::nullopt, 0,
+                binary ? FrameKind::BinaryControl : FrameKind::Text};
+    if (!AllowAssetReplyLocked(client, frame.Cost())) {
+        EnqueueRequestError(client, request, kAssetBackpressure);
+        return;
+    }
+    Enqueue(client, std::move(frame));
+}
+
+bool WebSocketServer::AllowAssetReplyLocked(
+    const ClientInfo& client, size_t cost) {
+    const auto limit = kControlBufferLimit - kAssetResponseNoticeReserve;
+    if (cost <= kAssetResponseNoticeReserve ||
+        cost <= limit - std::min(limit, client.OutstandingControlBytes())) {
+        return true;
+    }
+    ++asset_responses_backpressured_;
+    return false;
 }
 
 void WebSocketServer::EnqueueServiceCallEvent(
@@ -2079,106 +2477,133 @@ void WebSocketServer::EnqueueServiceCallEvent(
     Enqueue(client, std::move(frame));
 }
 
-void WebSocketServer::RequestLoop(RequestQueue& requests, bool poll_control) {
+void WebSocketServer::SendControlNotices(std::vector<ControlReply> notices) {
+    for (auto& notice : notices) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!notice.on_enqueued) {
+            SendReplyLocked(notice.client, std::move(notice.payload));
+            continue;
+        }
+        const auto target = active_clients_.find(notice.client);
+        if (target == active_clients_.end() || target->second->closing) {
+            continue;
+        }
+        auto& client = *target->second;
+        Frame frame{std::move(notice.payload), std::nullopt};
+        Frame follow_up{std::move(notice.follow_up), std::nullopt};
+        const auto cost = frame.Cost() + (follow_up.payload ? follow_up.Cost() : 0);
+        const auto limit = notice.kind == PollNoticeKind::ParameterValues
+                               ? kParameterNoticeBufferLimit
+                               : kControlBufferLimit;
+        const auto available =
+            limit - std::min(limit, client.OutstandingControlBytes());
+        if (cost > available) {
+            if (notice.kind == PollNoticeKind::ServiceCatalog) {
+                ++client.deferred_service_catalog_updates;
+            } else {
+                ++client.deferred_parameter_updates;
+            }
+            continue;
+        }
+        Enqueue(client, std::move(frame));
+        if (follow_up.payload) {
+            Enqueue(client, std::move(follow_up));
+        }
+        notice.on_enqueued();
+    }
+}
+
+void WebSocketServer::RequestLoop(RequestQueue& requests, bool poll_control,
+                                  bool service_worker) {
     using Clock = std::chrono::steady_clock;
     auto next_poll = Clock::now();
+    auto& ready_clients =
+        service_worker ? requests.ready_services : requests.ready_clients;
+    auto& signal = service_worker ? requests.service_ready : requests.ready;
     while (running_) {
         std::unique_lock<std::mutex> lock(mutex_);
         const auto ready = [&] {
-            return !running_ || !requests.ready_clients.empty() ||
-                   (poll_control && client_cleanup_pending_);
+            return !running_ || !ready_clients.empty() ||
+                   (poll_control &&
+                    (client_cleanup_pending_ || client_catalog_pending_ ||
+                     backend_events_pending_));
         };
         if (poll_control) {
-            requests.ready.wait_until(lock, next_poll, ready);
+            signal.wait_until(lock, next_poll, ready);
         } else {
-            requests.ready.wait(lock, ready);
+            signal.wait(lock, ready);
         }
         if (!running_) {
             break;
         }
+        if (poll_control && backend_events_pending_) {
+            backend_events_pending_ = false;
+            lock.unlock();
+            try {
+                SendControlNotices(backend_->DrainEvents());
+            } catch (const std::exception& error) {
+                LOG(WARNING)
+                    << "Bridge control event processing failed: " << error.what();
+            }
+            lock.lock();
+            if (!running_) {
+                break;
+            }
+        }
         const auto now = Clock::now();
         const bool poll_due =
             poll_control && now >= next_poll &&
-            (requests.ready_clients.empty() ||
+            (ready_clients.empty() ||
              now - next_poll >= kMaxControlPollDefer);
         const bool cleanup_due = poll_control && client_cleanup_pending_;
-        if (poll_due || cleanup_due) {
+        const bool catalog_due = poll_control && client_catalog_pending_;
+        if (poll_due || cleanup_due || catalog_due) {
             std::unordered_set<ClientId> clients;
             clients.reserve(active_clients_.size());
             for (const auto& [id, _] : active_clients_) {
                 clients.insert(id);
             }
             client_cleanup_pending_ = false;
+            client_catalog_pending_ = false;
             lock.unlock();
             if (cleanup_due) {
                 backend_->PruneClients(clients);
             }
-            if (poll_due) {
+            if (poll_due || catalog_due) {
                 try {
-                    for (auto& notice : backend_->Poll(clients)) {
-                        std::lock_guard<std::mutex> send_lock(mutex_);
-                        if (notice.on_enqueued) {
-                            const auto target = active_clients_.find(notice.client);
-                            if (target == active_clients_.end()) {
-                                continue;
-                            }
-                            auto& client = *target->second;
-                            Frame frame{std::move(notice.payload), std::nullopt};
-                            Frame follow_up{std::move(notice.follow_up),
-                                            std::nullopt};
-                            const auto cost =
-                                frame.Cost() +
-                                (follow_up.payload ? follow_up.Cost() : 0);
-                            const auto available = kControlBufferLimit -
-                                std::min(kControlBufferLimit,
-                                         client.OutstandingControlBytes());
-                            if (cost > available) {
-                                if (notice.kind == PollNoticeKind::ServiceCatalog) {
-                                    ++client.deferred_service_catalog_updates;
-                                } else {
-                                    ++client.deferred_parameter_updates;
-                                }
-                                continue;
-                            }
-                            Enqueue(client, std::move(frame));
-                            if (follow_up.payload) {
-                                Enqueue(client, std::move(follow_up));
-                            }
-                            notice.on_enqueued();
-                            continue;
-                        }
-                        SendReplyLocked(notice.client,
-                                        std::move(notice.payload));
-                    }
+                    SendControlNotices(poll_due ? backend_->Poll(clients)
+                                                : backend_->PollServiceCatalog(clients));
                 } catch (const std::exception& error) {
                     LOG(WARNING)
                         << "Bridge control poll failed: " << error.what();
                 }
-                next_poll = Clock::now() + std::chrono::seconds(1);
-                continue;
+                if (poll_due) {
+                    next_poll = Clock::now() + std::chrono::seconds(1);
+                    continue;
+                }
             }
             lock.lock();
-            if (!running_ || requests.ready_clients.empty()) {
-                continue;
-            }
+        }
+
+        if (!running_ || ready_clients.empty()) {
+            continue;
         }
 
         // Run one request per ready client, preserving FIFO within each client.
-        const auto client_id = requests.ready_clients.front();
-        requests.ready_clients.pop_front();
+        const auto client_id = ready_clients.front();
+        ready_clients.pop_front();
         const auto pending = requests.by_client.find(client_id);
         auto& queue = pending->second;
-        auto request = std::move(queue.front());
-        queue.pop_front();
-        if (queue.empty()) {
-            requests.by_client.erase(pending);
-        } else {
-            requests.ready_clients.push_back(client_id);
-        }
+        auto request = std::move(queue.pending.front());
+        queue.pending.pop_front();
+        queue.executing = true;
         --requests.count;
         requests.bytes -= request.cost;
+        ++requests.active_count;
+        requests.active_bytes += request.cost;
         const auto client = active_clients_.find(client_id);
         if (client == active_clients_.end()) {
+            FinishRequest(requests, client_id, request.cost);
             continue;
         }
         const auto started = Clock::now();
@@ -2190,6 +2615,7 @@ void WebSocketServer::RequestLoop(RequestQueue& requests, bool poll_control) {
             EnqueueServiceCallEvent(expired_client, request.message,
                                     "queueExpired", request.queued,
                                     std::nullopt, started);
+            FinishRequest(requests, client_id, request.cost);
             continue;
         }
         const auto& op = request.message["op"];
@@ -2211,8 +2637,15 @@ void WebSocketServer::RequestLoop(RequestQueue& requests, bool poll_control) {
         std::vector<ControlReply> notices;
         try {
             if (fetch_asset) {
+                const auto can_read = [this, client_id](size_t bytes) {
+                    std::lock_guard<std::mutex> send_lock(mutex_);
+                    const auto target = active_clients_.find(client_id);
+                    return target != active_clients_.end() &&
+                           AllowAssetReplyLocked(*target->second,
+                                                 Frame::CostForPayload(bytes));
+                };
                 response = backend_->FetchAsset(request.message, *cancelled,
-                                                 &binary_reply);
+                                                 can_read, &binary_reply);
             } else {
                 response = backend_->Handle(client_id, request.message,
                                             std::move(request.binary),
@@ -2234,6 +2667,8 @@ void WebSocketServer::RequestLoop(RequestQueue& requests, bool poll_control) {
             }
         }
         if (cancelled && cancelled->load(std::memory_order_relaxed)) {
+            lock.lock();
+            FinishRequest(requests, client_id, request.cost);
             continue;
         }
         const auto finished = Clock::now();
@@ -2257,13 +2692,13 @@ void WebSocketServer::RequestLoop(RequestQueue& requests, bool poll_control) {
             payload = std::make_shared<const std::string>(
                 response.dump(-1, ' ', false, Json::error_handler_t::replace));
         }
-        if (payload || service_call || !notices.empty()) {
-            lock.lock();
-            if (payload) {
+        if (payload || service_call) {
+            std::lock_guard<std::mutex> send_lock(mutex_);
+            if (payload && fetch_asset) {
+                SendAssetReplyLocked(client_id, request.message,
+                                     std::move(payload), has_binary_reply);
+            } else if (payload) {
                 SendReplyLocked(client_id, std::move(payload), has_binary_reply);
-            }
-            for (auto& notice : notices) {
-                SendReplyLocked(notice.client, std::move(notice.payload));
             }
             if (service_call) {
                 const auto caller = active_clients_.find(client_id);
@@ -2274,6 +2709,9 @@ void WebSocketServer::RequestLoop(RequestQueue& requests, bool poll_control) {
                 }
             }
         }
+        SendControlNotices(std::move(notices));
+        lock.lock();
+        FinishRequest(requests, client_id, request.cost);
     }
 }
 
@@ -2285,14 +2723,14 @@ bool WebSocketServer::AcceptConnection(const mg_connection* conn) const {
         return false;
     }
     const auto* origin = mg_get_header(conn, "Origin");
-    // Foxglove Studio desktop (Electron) sends Origin: file://. That is not a
-    // browser site, so it is not subject to the HTTP(S) allowlist.
-    if (origin && std::string_view(origin) != "file://") {
-        if (std::find(options_.allowed_origins.begin(),
-                      options_.allowed_origins.end(),
-                      origin) == options_.allowed_origins.end()) {
-            return false;
-        }
+    const bool allowed_origin =
+        origin && std::find(options_.allowed_origins.begin(),
+                            options_.allowed_origins.end(),
+                            origin) != options_.allowed_origins.end();
+    // Preserve the desktop file origin for clients that use the bearer header.
+    const bool desktop_origin = origin && std::string_view(origin) == "file://";
+    if (origin && !allowed_origin && !desktop_origin) {
+        return false;
     }
     if (auth_token_.empty()) {
         return true;
@@ -2303,7 +2741,7 @@ bool WebSocketServer::AcceptConnection(const mg_connection* conn) const {
         return supplied.substr(0, prefix.size()) == prefix &&
                EqualToken(supplied.substr(prefix.size()), auth_token_);
     }
-    if (!origin || !request->is_ssl || browser_token_.empty()) {
+    if (!allowed_origin || !request->is_ssl || browser_token_.empty()) {
         return false;
     }
     const auto* protocols = mg_get_header(conn, "Sec-WebSocket-Protocol");

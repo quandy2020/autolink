@@ -22,7 +22,7 @@ from uuid import uuid4
 from urllib.parse import urlsplit, urlunsplit
 
 import websockets
-from websockets.exceptions import InvalidHandshake
+from websockets.exceptions import ConnectionClosed, InvalidHandshake
 from google.protobuf import descriptor_pb2, descriptor_pool, json_format, message_factory
 
 
@@ -285,9 +285,18 @@ async def check_controls(ws, info, channel, args, echo_socket):
             await expect_binary_asset_error(ws, 86, uri=alias)
             await expect_binary_asset_error(ws, 87, uri="package://fixture_package/meshes/linked.bin")
             assert "assetRanges" in capabilities
+            assert "assetMetadata" in capabilities
             large_uri = package_uri.rsplit("/", 1)[0] + "/large.bin"
             whole = await command(ws, "fetchAsset", "fetchAssetResponse", uri=large_uri)
             assert not whole["ok"]
+            metadata = await command(ws, "fetchAsset", "fetchAssetResponse",
+                                     uri=large_uri, metadataOnly=True)
+            assert metadata["ok"] and metadata["totalSize"] == 8 * 1024 * 1024 + 4
+            assert metadata["version"] and "data" not in metadata
+            denied = await command(ws, "fetchAsset", "fetchAssetResponse",
+                                   uri=alias, metadataOnly=True)
+            assert not denied["ok"] and "version" not in denied and "totalSize" not in denied
+            await expect_binary_asset_error(ws, 90, uri=large_uri, metadataOnly=True)
             page = await command(ws, "fetchAsset", "fetchAssetResponse", uri=large_uri,
                                  offset=8 * 1024 * 1024 - 1, length=64)
             assert page["ok"] and page["offset"] == 8 * 1024 * 1024 - 1
@@ -295,6 +304,7 @@ async def check_controls(ws, info, channel, args, echo_socket):
             assert base64.b64decode(page["data"]) == b"\x00tail"
             await ws.send(json.dumps({"op": "fetchAsset", "uri": large_uri,
                                       "encoding": "binary", "requestId": 88,
+                                      "ifVersion": metadata["version"],
                                       "offset": 8 * 1024 * 1024, "length": 2}))
             frame = await receive(ws, lambda value: isinstance(value, bytes)
                                   and len(value) >= 10 and value[0] == 4)
@@ -457,6 +467,12 @@ async def check(args):
             assert socket.subprotocol == "autolink.websocket.v1"
             await receive(socket, operation("serverInfo"))
         await expect_handshake_denied(url, **dict(browser, origin=None))
+        await expect_handshake_denied(url, **dict(browser, origin="file://"))
+        async with websockets.connect(
+            url, **dict(connection_options, origin="file://")
+        ) as desktop:
+            assert desktop.subprotocol == "autolink.websocket.v1"
+            await receive(desktop, operation("serverInfo"))
         await expect_handshake_denied(url, **dict(browser, subprotocols=[credential]))
         await expect_handshake_denied(url, **dict(browser, additional_headers={"Authorization": "Bearer wrong"}))
         wrong = credential[:-1] + ("A" if credential[-1] != "A" else "B")
@@ -533,14 +549,14 @@ async def check(args):
                 await receive(first, topic_frame)
 
             assert "subscriptionMaxPayload" in info["capabilities"]
+            assert "subscriptionUpdateLimits" in info["capabilities"]
             rejected = await command(
                 first, "subscribe", "subscribeResult",
                 subscriptions=[dict(subscription, maxPayloadBytes=0)])
             assert not rejected["ok"]
-            await command(first, "unsubscribe", "unsubscribeResult", subscriptionIds=[11])
             bounded = await command(
                 first, "subscribe", "subscribeResult",
-                subscriptions=[dict(subscription, id=12, maxPayloadBytes=1)])
+                subscriptions=[dict(subscription, maxPayloadBytes=1)])
             assert bounded["ok"]
             for _ in range(3):
                 peer_sample = await receive(second, topic_frame)
@@ -560,11 +576,11 @@ async def check(args):
                     await asyncio.sleep(0.05)
 
             await asyncio.wait_for(wait_for_oversized_sample(), timeout=5)
-            await command(first, "unsubscribe", "unsubscribeResult", subscriptionIds=[12])
             resumed = await command(first, "subscribe", "subscribeResult",
-                                    subscriptions=[subscription])
+                                    subscriptions=[dict(subscription, maxPayloadBytes=None)])
             assert resumed["ok"]
-            await receive(first, topic_frame)
+            restored_sample = await receive(first, topic_frame)
+            assert struct.unpack_from("<I", restored_sample, 1)[0] == subscription["id"]
 
         for delta in (True, False):
             reply = await command(second, "subscribeConnectionGraph", "connectionGraphSubscription",
@@ -675,6 +691,64 @@ async def wait_ready(process, output, marker):
             await asyncio.sleep(0.05)
 
     await asyncio.wait_for(poll(), timeout=10)
+
+
+async def check_service_restart(args):
+    options = websocket_options(args)
+    async with (
+        websockets.connect(args.url, **options) as watcher,
+        websockets.connect(args.url, **options) as caller,
+    ):
+        async def advertised():
+            notice = await receive(watcher, lambda value: operation("advertiseServices")(value)
+                                   and any(item["name"] == args.service
+                                           for item in value["services"]))
+            return next(item for item in notice["services"] if item["name"] == args.service)
+
+        previous = await advertised()
+        before = await command(caller, "getDiagnostics", "diagnostics")
+        restart = args.service.rsplit("/", 1)[0] + "/restart_service"
+        reply = await command(caller, "setParameters", "setParametersResult",
+                              parameters=[{"name": restart, "value": True}])
+        assert reply["results"] == [{"name": restart, "ok": True}]
+        await receive(watcher, lambda value: operation("unadvertiseServices")(value)
+                      and previous["id"] in value["serviceIds"])
+        current = await advertised()
+        assert current["id"] > previous["id"]
+        assert current["request"] == previous["request"]
+        assert current["response"] == previous["response"]
+
+        async def wait_for_catalog_refresh():
+            while True:
+                stats = await command(caller, "getDiagnostics", "diagnostics")
+                if stats["serviceCatalogTopologyRefreshes"] > before["serviceCatalogTopologyRefreshes"]:
+                    return
+                await asyncio.sleep(0.02)
+
+        await asyncio.wait_for(wait_for_catalog_refresh(), timeout=3)
+        encoding = b"json"
+        payload = args.request.encode()
+        await watcher.send(struct.pack("<BIII", 2, previous["id"], 99, len(encoding))
+                           + encoding + payload)
+        stale = await receive(watcher, lambda value: operation("serviceCallFailure")(value)
+                              and value.get("callId") == 99)
+        assert stale["serviceId"] == previous["id"]
+
+        encoding = b"protobuf"
+        payload = json_format.ParseDict(json.loads(args.request),
+                                        message_type(current["request"])()).SerializeToString()
+        await watcher.send(struct.pack("<BIII", 2, current["id"], 100, len(encoding))
+                           + encoding + payload)
+        frame = await receive(watcher, lambda value: isinstance(value, bytes)
+                              and len(value) >= 13 and value[0] == 3)
+        assert struct.unpack_from("<BIII", frame) == (3, current["id"], 100, len(encoding))
+        assert frame[13:13 + len(encoding)] == encoding
+        result = message_type(current["response"]).FromString(frame[13 + len(encoding):])
+        assert json_format.MessageToDict(result) == json.loads(args.expect_response)
+
+        reply = await command(caller, "callService", "serviceCallResponse",
+                              service=args.service, value=json.loads(args.request))
+        assert reply["value"] == json.loads(args.expect_response)
 
 
 async def check_fixture_departure(args, fixture):
@@ -1086,6 +1160,41 @@ async def check_inline_publication(args, prefix):
             break
         else:
             raise AssertionError("The inline-schema publication did not reach its subscriber")
+        limited = await command(
+            reader, "subscribe", "subscribeResult",
+            subscriptions=[{"id": 97, "channelId": channel["id"], "minIntervalMs": 60_000}])
+        assert limited["ok"]
+        before = await command(reader, "getDiagnostics", "diagnostics")
+        await command(publisher, "publish", "publishResult", channelId=97,
+                      value={"detail": {"label": "x" * args.fixture_send_limit}})
+
+        async def wait_for_budget_drop():
+            while True:
+                stats = await command(reader, "getDiagnostics", "diagnostics")
+                if stats["dataDropped"] > before["dataDropped"]:
+                    return
+                await asyncio.sleep(0.02)
+
+        await asyncio.wait_for(wait_for_budget_drop(), timeout=3)
+        await command(publisher, "publish", "publishResult", channelId=97, value=value)
+        recovered = await receive(reader, topic_frame)
+        assert json_format.MessageToDict(message.FromString(recovered[13:])) == value
+        try:
+            await command(publisher, "callService", "serviceCallResponse",
+                          service=args.service,
+                          value={"requestKey": "73", "label": "bridge-publication-conflict-on"})
+            await receive(reader, lambda notice: operation("unadvertise")(notice)
+                          and channel["id"] in notice["channelIds"])
+            conflict = await command(publisher, "publish", "status", channelId=97, value=value)
+            assert conflict["message"] == "Publication schema conflicts with channel endpoints"
+        finally:
+            await command(publisher, "callService", "serviceCallResponse",
+                          service=args.service,
+                          value={"requestKey": "73", "label": "bridge-publication-conflict-off"})
+        restored = await receive(reader, lambda notice: operation("advertise")(notice)
+                                 and any(row["topic"] == topic for row in notice["channels"]))
+        channel = next(row for row in restored["channels"] if row["topic"] == topic)
+        await command(publisher, "publish", "publishResult", channelId=97, value=value)
         await command(publisher, "unadvertise", "clientUnadvertiseResult", channelId=97)
         await receive(reader, lambda value: operation("unadvertise")(value)
                       and channel["id"] in value["channelIds"])
@@ -1093,6 +1202,40 @@ async def check_inline_publication(args, prefix):
             snapshot = await receive(newcomer, operation("advertise"))
             assert any(row["topic"] == args.topic for row in snapshot["channels"])
             assert all(row["topic"] != topic for row in snapshot["channels"])
+
+
+async def check_native_parameter_events(args, topic_prefix):
+    name = args.parameter
+    event_topic = topic_prefix + "/__parameter_events"
+    options = websocket_options(args)
+    async with (
+        websockets.connect(args.url, **options) as watcher,
+        websockets.connect(args.url, **options) as caller,
+    ):
+        catalog = await receive(watcher, operation("advertise"))
+        assert all(row["topic"] != event_topic for row in catalog["channels"])
+        reply = await command(caller, "advertise", "clientAdvertiseResult",
+                              channels=[{"id": 98, "topic": event_topic,
+                                         "schemaName": "autolink.proto.ParameterEvent"}])
+        assert not reply["ok"] and reply["results"] == [
+            {"channelId": 98, "ok": False, "message": "Publication topic is not allowed"},
+        ]
+        await command(watcher, "subscribeParameterUpdates", "parameterSubscriptions",
+                      parameterNames=[name])
+
+        async def next_value():
+            message = await receive(
+                watcher, lambda value: operation("parameterValues")(value)
+                and "id" not in value
+                and any(item["name"] == name for item in value["parameters"]))
+            return next(item["value"] for item in message["parameters"]
+                        if item["name"] == name)
+
+        assert await next_value() == 7
+        await command(caller, "callService", "serviceCallResponse",
+                      service=args.service,
+                      value={"requestKey": "73", "label": "bridge-parameter-events"})
+        assert [await next_value() for _ in range(4)] == [8, 7, None, 7]
 
 
 async def check_parameter_precision(args, prefix):
@@ -1121,6 +1264,152 @@ async def check_parameter_precision(args, prefix):
         finally:
             result = await command(ws, "setParameters", "setParametersResult", parameters=[{"name": name}])
             assert result["results"] == [{"name": name, "ok": True}]
+
+
+async def check_nested_parameter_routes(args, prefix):
+    name = prefix + "/nested/value"
+    async with websockets.connect(args.url, **websocket_options(args)) as ws:
+        async def call_fixture(label):
+            return await command(ws, "callService", "serviceCallResponse",
+                                 service=args.service,
+                                 value={"requestKey": "73", "label": label})
+
+        await call_fixture("bridge-nested-parameters-on")
+        try:
+            async def wait_for_nested_node():
+                while True:
+                    reply = await command(ws, "getParameters", "parameterValues",
+                                          parameterNames=[name])
+                    if reply["parameters"] == [{"name": name, "value": 29}]:
+                        return
+                    await asyncio.sleep(0.02)
+
+            await asyncio.wait_for(wait_for_nested_node(), timeout=4)
+            for fields in ({}, {"parameterNames": [name, args.parameter]}):
+                reply = await command(ws, "getParameters", "parameterValues", **fields)
+                matching = [item for item in reply["parameters"] if item["name"] == name]
+                assert matching == [{"name": name, "value": 29}], matching
+            reply = await command(ws, "setParameters", "setParametersResult",
+                                  parameters=[{"name": name, "value": 31}])
+            assert reply["results"] == [{"name": name, "ok": True}]
+            reply = await command(ws, "getParameters", "parameterValues")
+            matching = [item for item in reply["parameters"] if item["name"] == name]
+            assert matching == [{"name": name, "value": 31}], matching
+        finally:
+            await call_fixture("bridge-nested-parameters-off")
+
+
+async def check_parameter_poll_isolation(args, prefix):
+    name = prefix + "_legacy/slow_value"
+    options = websocket_options(args)
+    async with (
+        websockets.connect(args.url, **options) as watcher,
+        websockets.connect(args.url, **options) as caller,
+    ):
+        async def call_fixture(label):
+            return await command(caller, "callService", "serviceCallResponse",
+                                 service=args.service,
+                                 value={"requestKey": "73", "label": label})
+
+        await call_fixture("bridge-legacy-poll-on")
+        try:
+            await command(watcher, "subscribeParameterUpdates", "parameterSubscriptions",
+                          parameterNames=[name])
+
+            async def probe_during_read():
+                while True:
+                    reply = await call_fixture("bridge-legacy-poll-probe")
+                    if base64.b64decode(reply["value"]["echoedLabel"]) == b"active":
+                        return
+                    await asyncio.sleep(0.02)
+
+            await asyncio.wait_for(probe_during_read(), timeout=5)
+            sample = await receive(watcher, lambda value: operation("parameterValues")(value)
+                                   and {"name": name, "value": 7} in value["parameters"])
+            assert "id" not in sample
+        finally:
+            await command(watcher, "unsubscribeParameterUpdates",
+                          "parameterSubscriptions", parameterNames=[name])
+            await call_fixture("bridge-legacy-poll-off")
+
+
+async def check_parameter_update_pages(args, prefix):
+    values = {f"{prefix}/fixture_page_{index}": str(index) * (220 * 1024)
+              for index in range(5)}
+    async with websockets.connect(args.url, **websocket_options(args)) as ws:
+        try:
+            for name, value in values.items():
+                reply = await command(ws, "setParameters", "setParametersResult",
+                                      parameters=[{"name": name, "value": value}])
+                assert reply["results"] == [{"name": name, "ok": True}]
+            reply = await command(ws, "subscribeParameterUpdates", "parameterSubscriptions",
+                                  parameterNames=list(values))
+            assert not reply["partial"] and set(reply["parameterNames"]) == set(values)
+            pending = values.copy()
+            pages = 0
+            while pending:
+                page = await receive(ws, lambda value: operation("parameterValues")(value)
+                                     and "id" not in value)
+                assert page["parameters"]
+                assert len(json.dumps(page, separators=(",", ":")).encode()) <= 1024 * 1024
+                for item in page["parameters"]:
+                    assert item["value"] == pending.pop(item["name"])
+                pages += 1
+            assert pages >= 2
+        finally:
+            await command(ws, "unsubscribeParameterUpdates", "parameterSubscriptions",
+                          parameterNames=[])
+            reply = await command(ws, "setParameters", "setParametersResult",
+                                  parameters=[{"name": name} for name in values])
+            assert all(item["ok"] for item in reply["results"])
+
+
+async def check_service_control_isolation(args):
+    options = websocket_options(args)
+    async with (
+        websockets.connect(args.url, **options) as owner,
+        websockets.connect(args.url, **options) as peer,
+    ):
+        advertised = await command(
+            peer, "advertise", "clientAdvertiseResult", channelId=82,
+            topic=args.publish_topic, schemaName="autolink.examples.Chatter",
+            encoding="json")
+        assert advertised["ok"]
+        await command(peer, "subscribeParameterUpdates", "parameterSubscriptions",
+                      parameterNames=[args.parameter])
+
+        async def wait_for_value(value):
+            await receive(peer, lambda item: operation("parameterValues")(item)
+                          and any(entry["name"] == args.parameter and entry["value"] == value
+                                  for entry in item["parameters"]))
+
+        await wait_for_value(7)
+        await owner.send(json.dumps({
+            "op": "callService", "id": "isolated-rpc", "service": args.service,
+            "value": {"requestKey": "73", "label": "bridge-service-isolation"},
+        }))
+        await owner.send(json.dumps({"op": "listServices", "id": "after-rpc"}))
+        await wait_for_value(8)
+        diagnostics = await command(peer, "getDiagnostics", "diagnostics")
+        assert diagnostics["activeControlRequests"] >= 1
+        assert diagnostics["activeControlRequestBytes"] > 0
+        assert (diagnostics["pendingControlBytes"] + diagnostics["activeControlRequestBytes"]
+                <= 32 * 1024 * 1024)
+        await command(peer, "publish", "publishResult", channelId=82,
+                      value={"content": base64.b64encode(b"bridge-peer-during-service").decode()})
+        quick = await command(peer, "callService", "serviceCallResponse",
+                              service=args.service.rsplit("/", 1)[0] + "/quick",
+                              value={"requestKey": "23", "label": "parallel"})
+        assert quick["value"]["copiedKey"] == "23"
+        ids = {"isolated-rpc", "after-rpc"}
+        completed = [
+            await receive(owner, lambda value: isinstance(value, dict) and value.get("id") in ids)
+            for _ in range(2)
+        ]
+        assert [item["id"] for item in completed] == ["isolated-rpc", "after-rpc"]
+        assert completed[0]["op"] == "serviceCallResponse"
+        assert base64.b64decode(completed[0]["value"]["echoedLabel"]) == b"peer-received"
+        assert completed[1]["op"] == "serviceCatalog"
 
 
 async def check_control_round_robin(args):
@@ -1176,6 +1465,85 @@ async def check_control_round_robin(args):
                                 and value.get("id") == 604)
         assert expired["channelId"] == 83
         assert expired["message"] == "Bridge request expired before execution"
+
+
+async def check_graph_pages(args):
+    options = websocket_options(args)
+    async with (
+        websockets.connect(args.url, **options) as stream,
+        websockets.connect(args.url, **options) as pager,
+    ):
+        info = await receive(pager, operation("serverInfo"))
+        assert "connectionGraphPages" in info["capabilities"]
+        await command(stream, "subscribeConnectionGraph", "connectionGraphSubscription")
+        snapshot = await receive(stream, operation("connectionGraphUpdate"))
+        reply = await command(pager, "subscribeConnectionGraph",
+                              "connectionGraphSubscription", paged=True)
+        assert reply["paged"]
+        graph_revision = snapshot["revision"]
+        for section, id_field in (
+            ("nodes", None),
+            ("publishedTopics", "publisherIds"),
+            ("subscribedTopics", "subscriberIds"),
+            ("advertisedServices", "providerIds"),
+            ("calledServices", "callerIds"),
+        ):
+            expected = sorted([name] for name in snapshot["nodes"]) if not id_field else sorted(
+                [edge["name"], node]
+                for edge in snapshot[section] for node in edge[id_field])
+            fields = {"section": section, "revision": graph_revision, "limit": 1}
+            rows = []
+            for _ in range(len(expected) + 1):
+                page = await command(pager, "getConnectionGraph",
+                                     "connectionGraphPage", **fields)
+                assert page["revision"] == graph_revision and page["section"] == section
+                assert len(page["rows"]) <= 1
+                rows.extend(page["rows"])
+                if "nextAfter" not in page:
+                    break
+                assert page["nextAfter"] == page["rows"][-1]
+                fields["after"] = page["nextAfter"]
+            else:
+                raise AssertionError(f"Graph pagination did not finish for {section}")
+            assert rows == expected
+        stale = await command(pager, "getConnectionGraph", "status",
+                              section="nodes", revision=(1 << 63) - 1)
+        assert stale["message"] == "Connection graph revision changed. Restart pagination."
+        for ws in (stream, pager):
+            await command(ws, "unsubscribeConnectionGraph", "connectionGraphSubscription")
+        added_topic = args.publish_topic + "_aux"
+        publication = await command(
+            pager, "advertise", "clientAdvertiseResult", channelId=42,
+            topic=added_topic, encoding="protobuf", schemaName="autolink.examples.Chatter")
+        assert publication["ok"]
+        advertised = await receive(stream, lambda value: operation("advertise")(value)
+                                   and any(row["topic"] == added_topic for row in value["channels"]))
+        channel_id = next(row["id"] for row in advertised["channels"]
+                          if row["topic"] == added_topic)
+        try:
+            await command(pager, "subscribeConnectionGraph",
+                          "connectionGraphSubscription", paged=True)
+
+            async def read_current_graph():
+                while True:
+                    request = {"op": "getConnectionGraph", "id": "reopened-graph",
+                               "section": "publishedTopics"}
+                    await pager.send(json.dumps(request))
+                    page = await receive(pager, lambda value: isinstance(value, dict)
+                                         and value.get("id") == request["id"])
+                    if page["op"] == "connectionGraphPage":
+                        assert any(row[0] == added_topic for row in page["rows"]), page
+                        assert page["revision"] > graph_revision
+                        return
+                    assert page["message"] == "Connection graph snapshot is pending"
+                    await asyncio.sleep(0.02)
+
+            await asyncio.wait_for(read_current_graph(), timeout=3)
+        finally:
+            await command(pager, "unsubscribeConnectionGraph", "connectionGraphSubscription")
+            await command(pager, "unadvertise", "clientUnadvertiseResult", channelId=42)
+            await receive(stream, lambda value: operation("unadvertise")(value)
+                          and channel_id in value["channelIds"])
 
 
 async def check_graph_backpressure(args):
@@ -1276,9 +1644,67 @@ async def check_graph_backpressure(args):
             assert struct.unpack_from("<I", sample, 1)[0] == 63
             diagnostics = await command(slow, "getDiagnostics", "diagnostics")
             assert diagnostics["graphFramesCoalesced"] >= 1
+            assert diagnostics["graphRetryBytes"] == 0
             assert diagnostics["clockFramesCoalesced"] >= 2
             assert diagnostics["topicFramesCoalesced"] >= 1
             assert diagnostics["queuedDataFrames"] <= 2
+            publication = await command(
+                writer, "advertise", "clientAdvertiseResult", channelId=41,
+                topic=topic, encoding="protobuf", schemaName="autolink.examples.Chatter")
+            assert publication["ok"]
+            next_update = await receive(slow, lambda value: describes_topic(value, True))
+            assert not next_update["snapshot"]
+            assert next_update["baseRevision"] == latest["revision"]
+
+
+async def check_asset_response_backpressure(args):
+    endpoint = urlsplit(args.url)
+    options = websocket_options(args)
+    uri = "package://fixture_package/meshes/large.bin"
+    size = 8 * 1024 * 1024
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as receiver:
+        receiver.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 128 * 1024)
+        receiver.setblocking(False)
+        await asyncio.get_running_loop().sock_connect(receiver, (endpoint.hostname, endpoint.port))
+        async with (
+            websockets.connect(args.url, sock=receiver, ping_interval=None, **options) as slow,
+            websockets.connect(args.url, **options) as peer,
+        ):
+            info = await receive(slow, operation("serverInfo"))
+            assert "assetResponseBackpressure" in info["capabilities"]
+            before = await command(peer, "getDiagnostics", "diagnostics")
+            slow.transport.pause_reading()
+            try:
+                for request_id in range(200, 204):
+                    await slow.send(json.dumps({
+                        "op": "fetchAsset", "uri": uri, "encoding": "binary",
+                        "requestId": request_id, "offset": 0, "length": size,
+                    }))
+                async def wait_for_backpressure():
+                    while True:
+                        diagnostics = await command(peer, "getDiagnostics", "diagnostics")
+                        if diagnostics["assetResponsesBackpressured"] > before["assetResponsesBackpressured"]:
+                            assert diagnostics["activeClients"] == before["activeClients"]
+                            return
+                        await asyncio.sleep(0.02)
+
+                await asyncio.wait_for(wait_for_backpressure(), timeout=2)
+            finally:
+                slow.transport.resume_reading()
+
+            for request_id in range(200, 204):
+                frame = await receive(slow, lambda value: isinstance(value, bytes)
+                                      and len(value) >= 10 and value[0] == 4)
+                _, response_id, status, error_size = struct.unpack_from("<BIBI", frame)
+                assert response_id == request_id
+                if request_id < 203:
+                    assert status == 0 and error_size == 0 and len(frame) == size + 10
+                else:
+                    assert status == 1 and error_size == len(frame) - 10
+                    assert frame[10:].startswith(b"Asset response queue is full.")
+            retry = await command(slow, "fetchAsset", "fetchAssetResponse",
+                                  uri=uri, offset=0, length=1)
+            assert retry["ok"]
 
 
 async def check_stalled_write(args):
@@ -1328,6 +1754,22 @@ async def check_server_shutdown(args, process):
         assert process.returncode == 0, process.returncode
 
 
+async def check_message_size_limits(args):
+    chunk = "x" * (128 * 1024)
+    for label, message in (
+        ("single text frame", chunk + chunk + "x"),
+        ("reassembled text message", [chunk, chunk, "x"]),
+    ):
+        async with websockets.connect(args.url, **websocket_options(args)) as ws:
+            await receive(ws, operation("serverInfo"))
+            try:
+                await ws.send(message)
+            except ConnectionClosed:
+                pass
+            await asyncio.wait_for(ws.wait_closed(), timeout=5)
+            assert ws.close_code == 1009, (label, ws.close_code)
+
+
 async def run_fixture(build_dir, tls_certificate, tls_ca, bridge_executable=None):
     build = Path(build_dir).resolve()
     root = Path(__file__).resolve().parents[1]
@@ -1338,6 +1780,8 @@ async def run_fixture(build_dir, tls_certificate, tls_ca, bridge_executable=None
             raise SystemExit(f"Missing existing executable: {binary}")
 
     prefix = "bridge_fixture_" + uuid4().hex[:12]
+    topic_prefix = "/" + prefix
+    topic_pattern = re.escape(topic_prefix)
     origin = "http://127.0.0.1:3000"
     send_limit = 4096
     env = dict(os.environ, AUTOLINK_TOPOLOGY_BACKEND="local")
@@ -1372,15 +1816,21 @@ async def run_fixture(build_dir, tls_certificate, tls_ca, bridge_executable=None
                 await wait_ready(publisher, fixture_log, "Bridge fixture ready")
                 command_line = [
                     str(bridge), "--host", "127.0.0.1", "--port", str(port),
-                    "--topic-whitelist", re.escape(prefix) + "/(telemetry|incoming|incoming_aux|uploaded|raw)",
+                    "--topic-whitelist", topic_pattern + "/(telemetry|incoming|incoming_aux|uploaded|raw)",
                     "--topic-whitelist", "/autolink/rosout",
+                    "--topic-whitelist", topic_pattern + "/__parameter_events",
                     "--allow-raw-topics",
                     "--allow-raw-publish",
                     "--service-whitelist", re.escape(prefix) + "/convert",
-                    "--call-service-whitelist", re.escape(prefix) + "/convert",
-                    "--client-topic-whitelist", re.escape(prefix) + "/(incoming|incoming_aux|uploaded|raw)",
+                    "--call-service-whitelist", re.escape(prefix) + "/(convert|quick)",
+                    "--service-threads", "2",
+                    "--client-topic-whitelist", topic_pattern + "/(incoming|incoming_aux|uploaded|raw)",
+                    "--client-topic-whitelist", topic_pattern + "/__parameter_events",
                     "--parameter-whitelist",
-                    re.escape(prefix) + "/(fixture_value|fixture_large|remove_service|fixture_precision)",
+                    re.escape(prefix)
+                    + "/(fixture_value|fixture_large|remove_service|restart_service|fixture_precision|fixture_page_[0-4])",
+                    "--parameter-whitelist", re.escape(prefix) + "_legacy/slow_value",
+                    "--parameter-whitelist", re.escape(prefix) + "/nested/value",
                     "--allow-parameter-write", "--asset-root", str(asset_root),
                     "--asset-uri-allowlist", r"asset://allowed[.]bin",
                     "--asset-uri-allowlist", r"package://fixture_package/meshes/.*[.]bin",
@@ -1397,7 +1847,7 @@ async def run_fixture(build_dir, tls_certificate, tls_ca, bridge_executable=None
                 scheme = "wss" if tls_certificate else "ws"
                 args = argparse.Namespace(
                     build_dir=build,
-                    url=f"{scheme}://127.0.0.1:{port}/", topic=prefix + "/telemetry",
+                    url=f"{scheme}://127.0.0.1:{port}/", topic=topic_prefix + "/telemetry",
                     origin=origin, token_file=token, tls_ca=tls_ca,
                     service=prefix + "/convert", binary_service=True,
                     request=json.dumps({"requestKey": "73", "label": "fixture"}),
@@ -1407,21 +1857,30 @@ async def run_fixture(build_dir, tls_certificate, tls_ca, bridge_executable=None
                     remove_service_parameter=prefix + "/remove_service",
                     asset=("asset://allowed.bin", asset), asset_denied="asset://excluded.bin",
                     package_asset=("package://fixture_package/meshes/model.bin", package_asset),
-                    publish_topic=prefix + "/incoming",
+                    publish_topic=topic_prefix + "/incoming",
                     publish_value=json.dumps({"seq": "654321",
                                               "content": base64.b64encode(bytes(range(256))).decode("ascii")}),
                     expect_publish_echo=True,
                     fixture_send_limit=send_limit,
                     fixture_browser_token=bool(tls_certificate),
                 )
+                await check_message_size_limits(args)
                 await check_stalled_write(args)
+                await check_asset_response_backpressure(args)
+                await check_graph_pages(args)
                 await check_graph_backpressure(args)
                 await check(args)
                 await check_rosout(args, prefix)
-                await check_raw_topic(args, prefix)
+                await check_raw_topic(args, topic_prefix)
+                await check_native_parameter_events(args, topic_prefix)
+                await check_service_restart(args)
                 await check_parameter_precision(args, prefix)
+                await check_parameter_update_pages(args, prefix)
+                await check_nested_parameter_routes(args, prefix)
+                await check_parameter_poll_isolation(args, prefix)
+                await check_service_control_isolation(args)
                 await check_control_round_robin(args)
-                await check_inline_publication(args, prefix)
+                await check_inline_publication(args, topic_prefix)
                 json_port = loopback_port()
                 mock_conf_dir = work / "mock_runtime" / "conf"
                 mock_conf_dir.mkdir(parents=True)
@@ -1432,7 +1891,7 @@ async def run_fixture(build_dir, tls_certificate, tls_ca, bridge_executable=None
                 mock_env = dict(env, AUTOLINK_PATH=str(mock_conf_dir.parent))
                 json_command = [
                     str(bridge), "--host", "127.0.0.1", "--port", str(json_port),
-                    "--encoding", "json", "--topic-whitelist", re.escape(prefix) + "/(version_.*|raw)",
+                    "--encoding", "json", "--topic-whitelist", topic_pattern + "/(version_.*|raw)",
                     "--allow-raw-topics", "--capability", "rawTopics",
                     "--auth-token-file", str(token), "--allowed-origin", origin,
                     "--send-timeout-ms", "1500",
@@ -1450,8 +1909,8 @@ async def run_fixture(build_dir, tls_certificate, tls_ca, bridge_executable=None
                     json_args = argparse.Namespace(
                         **dict(vars(args), url=f"{scheme}://127.0.0.1:{json_port}/"))
                     await check_client_limit(json_args)
-                    await asyncio.wait_for(check_json_schemas(json_args, prefix), timeout=15)
-                    await check_raw_topic(json_args, prefix)
+                    await asyncio.wait_for(check_json_schemas(json_args, topic_prefix), timeout=15)
+                    await check_raw_topic(json_args, topic_prefix)
                 await check_fixture_departure(args, publisher)
                 await check_server_shutdown(args, server)
         except Exception:

@@ -21,6 +21,7 @@
 #include "autolink/common/types.hpp"
 #include "autolink/message/protobuf_factory.hpp"
 #include "autolink/message/raw_message.hpp"
+#include "autolink/parameter/parameter_service_names.hpp"
 #include "autolink/service_discovery/topology_manager.hpp"
 #include "autolink/time/clock.hpp"
 #include "autolink/tools/bridge/autolink_control.hpp"
@@ -64,7 +65,9 @@ bool EndsWith(const std::string& value, const std::string& suffix) {
 bool VisibleTopic(const std::vector<std::regex>& whitelist,
                   const std::string& name) {
     return !name.empty() && !EndsWith(name, SRV_CHANNEL_REQ_SUFFIX) &&
-           !EndsWith(name, SRV_CHANNEL_RES_SUFFIX) && Matches(whitelist, name);
+           !EndsWith(name, SRV_CHANNEL_RES_SUFFIX) &&
+           !EndsWith(name, PARAMETER_EVENT_CHANNEL_SUFFIX) &&
+           Matches(whitelist, name);
 }
 
 constexpr char kRawMessageType[] = "autolink.message.RawMessage";
@@ -229,7 +232,7 @@ bool BridgeApp::Start() {
     system_info_channel_ = 0;
     client_count_channel_ = 0;
     demand_revision_ = 0;
-    graph_requested_ = false;
+    graph_epoch_ = 0;
     try {
         for (const auto& pattern : options_.topic_whitelist) {
             topic_whitelist_.emplace_back(pattern);
@@ -452,13 +455,13 @@ void BridgeApp::Refresh() {
     demand_revision_ = demand.revision;
     const bool graph = options_.connection_graph && demand.graph;
     if (demand.topology_changed || now >= next_discovery_ ||
-        (graph && !graph_requested_)) {
-        RefreshTopology(graph);
+        (graph && demand.graph_epoch != graph_epoch_)) {
+        RefreshTopology(graph, demand.graph_epoch);
         next_discovery_ = now + std::chrono::milliseconds(500);
     } else if (graph && demand.graph_snapshot_pending) {
-        server_->SendPendingGraphSnapshots();
+        server_->SendPendingGraphSnapshots(demand.graph_epoch);
     }
-    graph_requested_ = graph;
+    graph_epoch_ = graph ? demand.graph_epoch : 0;
 
     if (options_.publish_time && now >= next_clock_) {
         server_->BroadcastTime();
@@ -487,7 +490,7 @@ void BridgeApp::WaitForWork() {
     server_->WaitForDemandChange(demand_revision_, deadline);
 }
 
-void BridgeApp::RefreshTopology(bool graph_requested) {
+void BridgeApp::RefreshTopology(bool graph_requested, uint64_t graph_epoch) {
     auto* topology = service_discovery::TopologyManager::Instance();
     auto channel_manager = topology->channel_manager();
     std::vector<proto::RoleAttributes> writers;
@@ -713,7 +716,7 @@ void BridgeApp::RefreshTopology(bool graph_requested) {
                 }
             }
         }
-        server_->UpdateGraph(std::move(graph));
+        server_->UpdateGraph(std::move(graph), graph_epoch);
     }
 }
 

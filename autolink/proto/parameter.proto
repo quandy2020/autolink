@@ -11,6 +11,11 @@ enum ParamType {
   PROTOBUF = 5;
 }
 
+message ParameterVersion {
+  fixed64 writer_id = 1;
+  uint64 revision = 2;
+}
+
 message Param {
   string name = 1;
   ParamType type = 2;
@@ -22,6 +27,7 @@ message Param {
     string string_value = 7;
   }
   bytes proto_desc = 8;
+  ParameterVersion version = 9;
 }
 
 message NodeName {
@@ -38,6 +44,7 @@ message BoolResult {
 
 message Params {
   repeated Param param = 1;
+  ParameterVersion version = 2;
 }
 
 message ParameterEvent {
@@ -45,4 +52,5 @@ message ParameterEvent {
     Param updated = 1;
     ParamName removed = 2;
   }
+  ParameterVersion version = 3;
 }

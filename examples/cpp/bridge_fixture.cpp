@@ -2,6 +2,7 @@
  * Copyright 2026 The Openbot Authors (duyongquan)
  *****************************************************************************/
 
+#include <atomic>
 #include <chrono>
 #include <iostream>
 #include <memory>
@@ -14,6 +15,7 @@
 #include "autolink/logger/log_rosout_bridge.hpp"
 #include "autolink/message/raw_message.hpp"
 #include "autolink/parameter/parameter_server.hpp"
+#include "autolink/parameter/parameter_service_names.hpp"
 #include "autolink/proto/proto_desc.pb.h"
 #include "bridge_fixture_request.pb.h"
 #include "bridge_fixture_response.pb.h"
@@ -91,23 +93,114 @@ int main(int argc, char** argv) {
     if (!node) {
         return 1;
     }
+    autolink::ParameterServer parameters(node);
     auto telemetry = node->CreateWriter<Chatter>(prefix + "/telemetry");
     if (!telemetry) {
         return 1;
     }
+    std::atomic<bool> peer_sample_received{false};
+    std::atomic<bool> peer_service_received{false};
     const auto echo_message =
-        [telemetry](const std::shared_ptr<const Chatter>& message) {
+        [telemetry, &peer_sample_received](const std::shared_ptr<const Chatter>& message) {
+            if (message->content() == "bridge-peer-during-service") {
+                peer_sample_received = true;
+            }
             telemetry->Write(*message);
         };
     auto echo = node->CreateReader<Chatter>(prefix + "/incoming", echo_message);
     auto auxiliary_echo =
         node->CreateReader<Chatter>(prefix + "/incoming_aux", echo_message);
-    auto service = node->CreateService<Request, Response>(
-        prefix + "/convert", [](const std::shared_ptr<Request>& request,
-                                std::shared_ptr<Response>& response) {
-            if (request->label() == "bridge-scheduling-probe") {
-                std::this_thread::sleep_for(std::chrono::milliseconds(450));
+    std::shared_ptr<autolink::Writer<Chatter>> conflicting_writer;
+    std::atomic<bool> legacy_read_active{false};
+    std::shared_ptr<autolink::Node> legacy_node;
+    std::shared_ptr<autolink::Service<autolink::proto::ParamName,
+                                     autolink::proto::Param>> legacy_get;
+    std::shared_ptr<autolink::Service<autolink::proto::NodeName,
+                                     autolink::proto::Params>> legacy_list;
+    std::shared_ptr<autolink::Node> nested_node;
+    std::unique_ptr<autolink::ParameterServer> nested_parameters;
+    const auto convert = [&](const std::shared_ptr<Request>& request,
+                             std::shared_ptr<Response>& response) {
+        if (request->label() == "bridge-scheduling-probe") {
+            std::this_thread::sleep_for(std::chrono::milliseconds(450));
+        }
+        if (request->label() == "bridge-parameter-events") {
+            parameters.SetParameter(autolink::Parameter("fixture_value", 8));
+            parameters.SetParameter(autolink::Parameter("fixture_value", 7));
+            parameters.UnsetParameter("fixture_value");
+            parameters.SetParameter(autolink::Parameter("fixture_value", 7));
+        }
+        if (request->label() == "bridge-publication-conflict-on") {
+            conflicting_writer = node->CreateWriter<Chatter>(prefix + "/uploaded");
+        } else if (request->label() == "bridge-publication-conflict-off") {
+            conflicting_writer.reset();
+        }
+        response->set_copied_key(request->request_key());
+        response->set_echoed_label(request->label());
+        if (request->label() == "bridge-service-isolation") {
+            peer_sample_received = false;
+            peer_service_received = false;
+            parameters.SetParameter(autolink::Parameter("fixture_value", 8));
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(750);
+            while ((!peer_sample_received.load() || !peer_service_received.load()) &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
+            response->set_echoed_label(
+                peer_sample_received.load() && peer_service_received.load()
+                    ? "peer-received" : "peer-blocked");
+            parameters.SetParameter(autolink::Parameter("fixture_value", 7));
+        }
+        if (request->label() == "bridge-nested-parameters-on") {
+            nested_node = autolink::CreateNode(prefix + "/nested");
+            if (!nested_node) {
+                return;
+            }
+            nested_parameters =
+                std::make_unique<autolink::ParameterServer>(nested_node);
+            parameters.SetParameter(autolink::Parameter("nested/value", 17));
+            nested_parameters->SetParameter(autolink::Parameter("value", 29));
+        } else if (request->label() == "bridge-nested-parameters-off") {
+            parameters.UnsetParameter("nested/value");
+            nested_parameters.reset();
+            nested_node.reset();
+        } else if (request->label() == "bridge-legacy-poll-on") {
+            legacy_node = autolink::CreateNode(prefix + "_legacy");
+            if (!legacy_node) {
+                return;
+            }
+            legacy_get = legacy_node->CreateService<autolink::proto::ParamName,
+                                                    autolink::proto::Param>(
+                autolink::FixParameterServiceName(
+                    legacy_node->Name(), autolink::GET_PARAMETER_SERVICE_NAME),
+                [&](const auto& key, auto& value) {
+                    legacy_read_active = true;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(850));
+                    value->set_name(key->value());
+                    value->set_type(autolink::proto::INT);
+                    value->set_int_value(7);
+                    legacy_read_active = false;
+                });
+            legacy_list = legacy_node->CreateService<autolink::proto::NodeName,
+                                                     autolink::proto::Params>(
+                autolink::FixParameterServiceName(
+                    legacy_node->Name(), autolink::LIST_PARAMETERS_SERVICE_NAME),
+                [](const auto&, auto&) {});
+        } else if (request->label() == "bridge-legacy-poll-probe") {
+            response->set_echoed_label(legacy_read_active.load() ? "active" : "idle");
+        } else if (request->label() == "bridge-legacy-poll-off") {
+            legacy_list.reset();
+            legacy_get.reset();
+            legacy_node.reset();
+        }
+    };
+    auto service =
+        node->CreateService<Request, Response>(prefix + "/convert", convert);
+    auto quick = node->CreateService<Request, Response>(
+        prefix + "/quick",
+        [&peer_service_received](const auto& request, auto& response) {
+            peer_service_received = true;
             response->set_copied_key(request->request_key());
             response->set_echoed_label(request->label());
         });
@@ -125,12 +218,11 @@ int main(int argc, char** argv) {
         caller_node->CreateClient<Request, Response>(prefix + "/convert");
     auto other_caller =
         caller_node->CreateClient<Request, Response>(prefix + "/convert");
-    if (!echo || !auxiliary_echo || !service || !older || !newer || !raw ||
+    if (!echo || !auxiliary_echo || !service || !quick || !older || !newer || !raw ||
         !caller || !other_caller) {
         return 1;
     }
 
-    autolink::ParameterServer parameters(node);
     parameters.SetParameter(autolink::Parameter("fixture_value", 7));
     parameters.SetParameter(
         autolink::Parameter("fixture_large", std::string(300 * 1024, 'x')));
@@ -148,6 +240,15 @@ int main(int argc, char** argv) {
     const autolink::message::RawMessage raw_sample(
         std::string("\0\xff\x80", 3));
     while (autolink::OK()) {
+        autolink::Parameter restart_service;
+        if (service &&
+            parameters.GetParameter("restart_service", &restart_service) &&
+            restart_service.AsBool()) {
+            parameters.UnsetParameter("restart_service");
+            service.reset();
+            service = node->CreateService<Request, Response>(prefix + "/convert",
+                                                              convert);
+        }
         autolink::Parameter remove_service;
         if (parameters.GetParameter("remove_service", &remove_service)) {
             if (service && remove_service.AsBool()) {

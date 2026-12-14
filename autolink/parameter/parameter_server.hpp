@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -84,11 +85,13 @@ public:
 
 private:
     void SetParameterProto(const Param& parameter);
+    void FillVersion(proto::ParameterVersion* version) const;
 
     std::shared_ptr<Node> node_;
     std::mutex param_map_mutex_;
     std::unordered_map<std::string, Param> param_map_;
     std::shared_ptr<Writer<proto::ParameterEvent>> event_writer_;
+    uint64_t revision_ = 0;
 
     std::shared_ptr<Service<ParamName, Param>> get_parameter_service_;
     std::shared_ptr<Service<Param, BoolResult>> set_parameter_service_;

@@ -129,6 +129,10 @@ void ConfigureBridge(CLI::App& app) {
                    "WebSocket worker threads")
         ->check(CLI::Range(1, 64))
         ->capture_default_str();
+    app.add_option("--service-threads", options->service_threads,
+                   "Workers for concurrent service calls")
+        ->check(CLI::Range(1u, bridge::BridgeOptions::kMaxServiceThreads))
+        ->capture_default_str();
     app.add_option("--max-clients", options->max_clients,
                    "Maximum WebSocket clients (0 uses the worker limit)")
         ->check(CLI::Range(0, 64))

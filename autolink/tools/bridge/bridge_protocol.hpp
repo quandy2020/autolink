@@ -83,6 +83,7 @@ struct ConnectionGraph {
 struct BridgeOptions {
     static constexpr unsigned kMinSendTimeoutMs = 100;
     static constexpr unsigned kMaxSendTimeoutMs = 30'000;
+    static constexpr unsigned kMaxServiceThreads = 16;
     std::string host = "127.0.0.1";
     uint16_t port = kDefaultPort;
     /** "autolink" or "foxglove". Exactly one subprotocol is offered. */
@@ -115,6 +116,7 @@ struct BridgeOptions {
     unsigned send_timeout_ms = 2000;
     bool prioritize_control = false;
     unsigned num_threads = 4;
+    unsigned service_threads = 2;
     unsigned max_clients = 0;
     bool connection_graph = true;
 };

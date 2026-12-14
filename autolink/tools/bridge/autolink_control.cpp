@@ -9,16 +9,19 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <deque>
 #include <functional>
 #include <future>
 #include <iterator>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <regex>
 #include <set>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 #include <fcntl.h>
@@ -35,6 +38,7 @@
 #include "autolink/tools/bridge/protobuf_schema.hpp"
 #include "autolink/tools/bridge/wire_encoding.hpp"
 #include "autolink/tools/cli/proto_json.hpp"
+#include "autolink/transport/qos/qos_profile_conf.hpp"
 
 namespace autolink {
 namespace tools {
@@ -61,11 +65,16 @@ constexpr size_t kMaxParameterWatches = 64;
 constexpr size_t kMaxParameterNameBytes = 32 * 1024;
 constexpr size_t kMaxParameterEntryBytes = 256 * 1024;
 constexpr size_t kParameterResponseBudget = 8 * 1024 * 1024;
+constexpr size_t kParameterUpdatePageTarget = 1024 * 1024;
 constexpr size_t kMaxPublications = 16;
 constexpr auto kParameterBatchBudget = 2s;
 constexpr auto kParameterPollBudget = 1100ms;
 constexpr auto kParameterPollNodeBudget = 350ms;
 constexpr size_t kParameterPollNodesPerRound = 4;
+constexpr size_t kMaxParameterEvents = 128;
+constexpr size_t kControlInboxBytes = 4 * 1024 * 1024;
+constexpr char kPublicationSchemaConflict[] =
+    "Publication schema conflicts with channel endpoints";
 
 Json Error(std::string message) {
     return {{"op", "status"}, {"level", 2}, {"message", std::move(message)}};
@@ -150,7 +159,9 @@ std::string AssetVersion(const struct stat& info) {
 const char* ReadAsset(int root, std::string_view uri,
                       const std::optional<AssetRange>& range,
                       std::string_view if_version,
-                      const std::atomic<bool>& cancelled, uint64_t* total_size,
+                      const std::atomic<bool>& cancelled,
+                      const std::function<bool(size_t)>& can_read,
+                      uint64_t* total_size,
                       std::string* version, std::string* output) {
     constexpr std::string_view asset_prefix = "asset://";
     constexpr std::string_view package_prefix = "package://";
@@ -208,12 +219,19 @@ const char* ReadAsset(int root, std::string_view uri,
     }
     const auto size = static_cast<uint64_t>(info.st_size);
     const auto start = range ? range->offset : 0;
-    if (start > size || size > (range ? kMaxAssetOffset : kMaxAssetBytes)) {
+    const auto max_size = range || !output ? kMaxAssetOffset : kMaxAssetBytes;
+    if (start > size || size > max_size) {
         return kAssetUnavailable;
     }
     *total_size = size;
+    if (!output) {
+        return nullptr;
+    }
     const auto count = static_cast<size_t>(
         range ? std::min<uint64_t>(range->length, size - start) : size);
+    if (!can_read(count)) {
+        return kAssetBackpressure;
+    }
     // Binary replies already contain the frame header. Fill the payload in place.
     const auto prefix_size = output->size();
     output->resize(prefix_size + count);
@@ -278,6 +296,7 @@ Schema FindSchema(const std::vector<RoleAttributes>& roles) {
 struct ServiceSchemas {
     Schema request;
     Schema response;
+    std::set<uint64_t> providers;
 };
 
 bool SameServiceSchemas(const ServiceSchemas& a, const ServiceSchemas& b) {
@@ -287,6 +306,10 @@ bool SameServiceSchemas(const ServiceSchemas& a, const ServiceSchemas& b) {
            a.response.desc == b.response.desc;
 }
 
+bool SameService(const ServiceSchemas& a, const ServiceSchemas& b) {
+    return a.providers == b.providers && SameServiceSchemas(a, b);
+}
+
 ServiceSchemas FindServiceSchemas(const std::string& name) {
     auto topology = service_discovery::TopologyManager::Instance();
     std::vector<RoleAttributes> readers, writers;
@@ -294,7 +317,14 @@ ServiceSchemas FindServiceSchemas(const std::string& name) {
         name + SRV_CHANNEL_REQ_SUFFIX, &readers);
     topology->channel_manager()->GetWritersOfChannel(
         name + SRV_CHANNEL_RES_SUFFIX, &writers);
-    return {FindSchema(readers), FindSchema(writers)};
+    ServiceSchemas result{FindSchema(readers), FindSchema(writers), {}};
+    for (const auto& writer : writers) {
+        if (!result.response.type.empty() &&
+            writer.message_type() == result.response.type) {
+            result.providers.insert(writer.id());
+        }
+    }
+    return result;
 }
 
 template <typename Request, typename Response>
@@ -302,7 +332,8 @@ std::shared_ptr<Response> Call(
     const std::shared_ptr<Node>& node, const std::string& service,
     std::shared_ptr<Request> request,
     Clock::time_point deadline = Clock::time_point::max(),
-    bool* timed_out = nullptr, const std::atomic<bool>* cancelled = nullptr) {
+    bool* timed_out = nullptr, const std::atomic<bool>* cancelled = nullptr,
+    const std::function<bool()>& can_dispatch = {}) {
     const auto is_cancelled = [cancelled] {
         return cancelled && cancelled->load(std::memory_order_relaxed);
     };
@@ -320,6 +351,9 @@ std::shared_ptr<Response> Call(
     if (ready_wait <= Clock::duration::zero() ||
         !client.WaitForService(
             std::chrono::duration_cast<std::chrono::nanoseconds>(ready_wait))) {
+        return nullptr;
+    }
+    if (can_dispatch && !can_dispatch()) {
         return nullptr;
     }
     const auto send_start = Clock::now();
@@ -583,24 +617,106 @@ public:
                 throw std::runtime_error("Cannot open the bridge asset root");
             }
         }
+        if (publish_.Enabled()) {
+            const std::weak_ptr<std::atomic<uint64_t>> revision =
+                publication_topology_revision_;
+            publication_topology_listener_ =
+                service_discovery::TopologyManager::Instance()
+                    ->channel_manager()
+                    ->AddChangeListener([revision](const proto::ChangeMsg& change) {
+                        const auto& role = change.role_attr();
+                        if (role.message_type().empty() ||
+                            role.message_type() == kRawType ||
+                            EndsWith(role.channel_name(), SRV_CHANNEL_REQ_SUFFIX) ||
+                            EndsWith(role.channel_name(), SRV_CHANNEL_RES_SUFFIX) ||
+                            EndsWith(role.channel_name(), PARAMETER_EVENT_CHANNEL_SUFFIX)) {
+                            return;
+                        }
+                        if (const auto active = revision.lock()) {
+                            active->fetch_add(1, std::memory_order_release);
+                        }
+                    });
+        }
+        if (services_.Enabled()) {
+            const std::weak_ptr<ControlInbox> inbox = control_events_;
+            const auto notify = [inbox] {
+                if (const auto events = inbox.lock()) {
+                    events->service_topology_revision.fetch_add(
+                        1, std::memory_order_release);
+                    std::lock_guard<std::mutex> lock(events->mutex);
+                    if (!events->services_changed) {
+                        events->services_changed = true;
+                        if (events->wakeup) {
+                            events->wakeup();
+                        }
+                    }
+                }
+            };
+            auto* topology = service_discovery::TopologyManager::Instance();
+            service_topology_listener_ =
+                topology->service_manager()->AddChangeListener(
+                    [notify, allowed = services_](const proto::ChangeMsg& change) {
+                        if (change.role_type() == proto::ROLE_SERVER &&
+                            allowed.Allows(change.role_attr().service_name())) {
+                            notify();
+                        }
+                    });
+            service_channel_listener_ =
+                topology->channel_manager()->AddChangeListener(
+                    [notify, allowed = services_](const proto::ChangeMsg& change) {
+                        const auto& channel = change.role_attr().channel_name();
+                        if (change.role_type() != proto::ROLE_READER &&
+                            change.role_type() != proto::ROLE_WRITER) {
+                            return;
+                        }
+                        const std::string_view suffix =
+                            change.role_type() == proto::ROLE_READER
+                                ? SRV_CHANNEL_REQ_SUFFIX : SRV_CHANNEL_RES_SUFFIX;
+                        if (!EndsWith(channel, suffix)) {
+                            return;
+                        }
+                        const auto name =
+                            channel.substr(0, channel.size() - suffix.size());
+                        if (allowed.Allows(name) ||
+                            (!name.empty() && name.front() == '/' &&
+                             allowed.Allows(name.substr(1)))) {
+                            notify();
+                        }
+                    });
+        }
     }
 
+    ~AutolinkControl() override;
     Json Handle(ClientId client, const Json& request, std::string binary,
                 Clock::time_point deadline, const std::atomic<bool>* cancelled,
                 std::string* binary_reply,
                 std::vector<ControlReply>* notices) override;
     Json FetchAsset(const Json& request,
                     const std::atomic<bool>& cancelled,
+                    const std::function<bool(size_t)>& can_read,
                     std::string* binary_reply) const override;
     void PruneClients(const std::unordered_set<ClientId>& connected) override;
+    void SetEventWakeup(std::function<void()> wakeup) override;
+    std::vector<ControlReply> DrainEvents() override;
+    uint64_t DroppedParameterEvents() const override {
+        return control_events_->dropped.load(std::memory_order_relaxed);
+    }
+    uint64_t ServiceTopologyRefreshes() const override {
+        return service_topology_refreshes_.load(std::memory_order_relaxed);
+    }
+    std::vector<ControlReply> PollServiceCatalog(
+        const std::unordered_set<ClientId>& connected) override;
     std::vector<ControlReply> Poll(
         const std::unordered_set<ClientId>& connected) override;
 
 private:
     struct Publication {
         std::string encoding;
+        std::string type;
         std::shared_ptr<const ProtobufSchema> codec;
         std::shared_ptr<Writer<RawMessage>> writer;
+        uint64_t checked_revision = 0;
+        bool compatible = false;
     };
 
     struct ServiceEntry {
@@ -613,21 +729,61 @@ private:
     };
 
     using ServiceCatalog = std::map<std::string, ServiceEntry>;
+    using ParameterValue = std::shared_ptr<const Json>;
+    using StagedParameterValues =
+        std::unordered_map<const ParameterValue*, ParameterValue>;
 
     struct ClientState {
         std::set<uint32_t> announced_services;
         uint64_t service_catalog_revision = 0;
         std::map<uint32_t, Publication> publications;
-        std::map<std::string, std::shared_ptr<const Json>> watched;
+        std::map<std::string, ParameterValue> watched;
+    };
+
+    struct ParameterEventSource {
+        std::string node;
+        uint64_t writer_id;
+    };
+
+    struct ParameterEventRecord {
+        std::shared_ptr<const ParameterEventSource> source;
+        std::shared_ptr<const proto::ParameterEvent> event;
+        size_t bytes;
+    };
+
+    struct ParameterBatch {
+        std::string node;
+        std::string name;
+        std::shared_ptr<proto::Param> single;
+        std::shared_ptr<proto::Params> list;
+    };
+
+    struct ParameterPollResult {
+        uint64_t start_change = 0;
+        std::vector<ParameterBatch> batches;
+    };
+
+    struct ControlInbox {
+        std::mutex mutex;
+        std::function<void()> wakeup;
+        bool services_changed = false;
+        std::atomic<uint64_t> service_topology_revision{0};
+        std::map<std::string, std::set<std::string>> watched;
+        std::deque<ParameterEventRecord> pending;
+        std::optional<ParameterPollResult> poll_result;
+        size_t bytes = 0;
+        std::atomic<uint64_t> dropped{0};
     };
 
     Json ChangePublications(ClientState& client, const Json& request,
                             bool advertise);
     const char* AddPublication(ClientState& client, uint32_t id,
                                const Json& request);
+    const char* CheckPublicationTopology(Publication& publication) const;
     Json Publish(ClientState& client, const Json& request, std::string binary,
                  const std::atomic<bool>* cancelled);
     void RefreshServices();
+    void AppendServiceNotices(std::vector<ControlReply>* notices);
     Json ListServices(const Json& request);
     Json CallService(const Json& request, std::string binary,
                      Clock::time_point deadline,
@@ -638,7 +794,16 @@ private:
     Json SetParameters(const Json& request, Clock::time_point deadline,
                        std::vector<ControlReply>* notices);
     void NotifyParameterWrite(const std::string& name, const proto::Param* value,
-                              std::vector<ControlReply>* notices);
+                              std::vector<ControlReply>* notices,
+                              StagedParameterValues& staged);
+    void RefreshParameterEventReaders(const ParameterNodes& nodes);
+    void DrainParameterEvents(std::vector<ControlReply>* notices);
+    void StartParameterPoll();
+    void ApplyParameterPoll(const ParameterPollResult& result,
+                            std::vector<ControlReply>* notices);
+    bool ObserveParameterVersion(const std::string& name, const std::string& node,
+                                 const proto::ParameterVersion& version,
+                                 bool is_event);
     Json WatchParameters(ClientState& client, const Json& request,
                          bool subscribe, Clock::time_point deadline,
                          const std::atomic<bool>* cancelled);
@@ -661,6 +826,21 @@ private:
         restrict_parameter_rpc_;
     Fd root_;
     std::map<ClientId, ClientState> clients_;
+    std::shared_ptr<std::atomic<uint64_t>> publication_topology_revision_ =
+        std::make_shared<std::atomic<uint64_t>>(1);
+    service_discovery::Manager::ChangeConnection publication_topology_listener_;
+    std::shared_ptr<ControlInbox> control_events_ =
+        std::make_shared<ControlInbox>();
+    service_discovery::Manager::ChangeConnection service_topology_listener_;
+    service_discovery::Manager::ChangeConnection service_channel_listener_;
+    std::atomic<uint64_t> service_topology_refreshes_{0};
+    std::map<std::string, std::shared_ptr<const ParameterEventSource>>
+        event_readers_;
+    std::map<std::string, std::string> parameter_watch_nodes_;
+    std::map<std::string, proto::ParameterVersion> parameter_versions_;
+    std::map<std::string, uint64_t> legacy_parameter_changes_;
+    uint64_t parameter_change_sequence_ = 0;
+    std::mutex service_catalog_mutex_;
     ServiceCatalog service_catalog_;
     // Only entries with a wire description are addressable by service ID.
     std::map<uint32_t, ServiceCatalog::const_iterator> advertised_services_;
@@ -668,7 +848,242 @@ private:
     Clock::time_point next_service_list_refresh_{};
     uint32_t next_service_id_ = 1;
     std::string last_watch_node_;
+    std::atomic<bool> parameter_poll_cancelled_{false};
+    std::future<void> parameter_poll_worker_;
 };
+
+AutolinkControl::~AutolinkControl() {
+    publication_topology_listener_.Disconnect();
+    service_topology_listener_.Disconnect();
+    service_channel_listener_.Disconnect();
+    parameter_poll_cancelled_.store(true, std::memory_order_relaxed);
+    SetEventWakeup({});
+    if (parameter_poll_worker_.valid()) {
+        parameter_poll_worker_.wait();
+    }
+    for (const auto& [node, _] : event_readers_) {
+        node_->DeleteReader(
+            common::GlobalData::CanonicalChannelName(ParameterEventChannel(node)));
+    }
+}
+
+void AutolinkControl::SetEventWakeup(std::function<void()> wakeup) {
+    std::lock_guard<std::mutex> lock(control_events_->mutex);
+    control_events_->wakeup = std::move(wakeup);
+}
+
+void AutolinkControl::RefreshParameterEventReaders(const ParameterNodes& nodes) {
+    const auto manager =
+        service_discovery::TopologyManager::Instance()->channel_manager();
+    ParameterNodes wanted;
+    std::map<std::string, std::set<std::string>> watched;
+    parameter_watch_nodes_.clear();
+    for (const auto& [_, client] : clients_) {
+        for (const auto& watch : client.watched) {
+            const auto& name = watch.first;
+            const auto [route, added] = parameter_watch_nodes_.try_emplace(name);
+            if (added) {
+                route->second = ParameterNode(nodes, name);
+                if (!route->second.empty()) {
+                    wanted.insert(route->second);
+                    watched[route->second].insert(
+                        name.substr(route->second.size() + 1));
+                }
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(control_events_->mutex);
+        control_events_->watched.swap(watched);
+    }
+    for (auto version = parameter_versions_.begin();
+         version != parameter_versions_.end();) {
+        if (parameter_watch_nodes_.count(version->first)) {
+            ++version;
+        } else {
+            version = parameter_versions_.erase(version);
+        }
+    }
+    for (auto change = legacy_parameter_changes_.begin();
+         change != legacy_parameter_changes_.end();) {
+        if (parameter_watch_nodes_.count(change->first)) {
+            ++change;
+        } else {
+            change = legacy_parameter_changes_.erase(change);
+        }
+    }
+    for (auto entry = event_readers_.begin(); entry != event_readers_.end();) {
+        if (wanted.count(entry->first)) {
+            ++entry;
+        } else {
+            node_->DeleteReader(common::GlobalData::CanonicalChannelName(
+                ParameterEventChannel(entry->first)));
+            entry = event_readers_.erase(entry);
+        }
+    }
+    const auto& event_type = proto::ParameterEvent::descriptor()->full_name();
+    for (const auto& node : wanted) {
+        const auto channel = common::GlobalData::CanonicalChannelName(
+            ParameterEventChannel(node));
+        std::vector<RoleAttributes> writers;
+        manager->GetWritersOfChannel(channel, &writers);
+        const auto writer =
+            std::find_if(writers.begin(), writers.end(), [&](const auto& writer) {
+                return writer.node_name() == node &&
+                       writer.message_type() == event_type;
+            });
+        if (writer == writers.end()) {
+            if (event_readers_.erase(node)) {
+                node_->DeleteReader(channel);
+            }
+            continue;
+        }
+        if (const auto existing = event_readers_.find(node);
+            existing != event_readers_.end()) {
+            if (existing->second->writer_id == writer->id()) {
+                continue;
+            }
+            event_readers_.erase(existing);
+            node_->DeleteReader(channel);
+        }
+        ReaderConfig config;
+        config.channel_name = channel;
+        config.qos_profile = transport::QosProfileConf::QOS_PROFILE_PARAM_EVENT;
+        config.qos_profile.set_depth(PARAMETER_EVENT_QUEUE_DEPTH);
+        config.pending_queue_size = PARAMETER_EVENT_QUEUE_DEPTH;
+        config.read_fifo = true;
+        const auto source = std::make_shared<const ParameterEventSource>(
+            ParameterEventSource{node, writer->id()});
+        const std::weak_ptr<ControlInbox> inbox = control_events_;
+        if (node_->CreateReader<proto::ParameterEvent>(
+                config, [inbox, source](const auto& event) {
+                    auto shared = inbox.lock();
+                    if (!shared || !event) {
+                        return;
+                    }
+                    if (!event->has_updated() && !event->has_removed()) {
+                        return;
+                    }
+                    if (event->version().writer_id() &&
+                        event->version().writer_id() != source->writer_id) {
+                        return;
+                    }
+                    const auto& name = event->has_updated()
+                                           ? event->updated().name()
+                                           : event->removed().value();
+                    std::lock_guard<std::mutex> lock(shared->mutex);
+                    const auto watched = shared->watched.find(source->node);
+                    if (watched == shared->watched.end() ||
+                        !watched->second.count(name)) {
+                        return;
+                    }
+                    const auto bytes = event->ByteSizeLong();
+                    if (bytes > MAX_PARAMETER_EVENT_BYTES) {
+                        shared->dropped.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    const bool needs_wakeup = shared->pending.empty();
+                    while (shared->pending.size() >= kMaxParameterEvents ||
+                           shared->bytes + bytes > kControlInboxBytes) {
+                        shared->bytes -= shared->pending.front().bytes;
+                        shared->pending.pop_front();
+                        shared->dropped.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    shared->pending.push_back({source, event, bytes});
+                    shared->bytes += bytes;
+                    if (needs_wakeup && shared->wakeup) {
+                        shared->wakeup();
+                    }
+                })) {
+            event_readers_.emplace(node, source);
+        }
+    }
+}
+
+bool AutolinkControl::ObserveParameterVersion(
+    const std::string& name, const std::string& node,
+    const proto::ParameterVersion& version, bool is_event) {
+    if (!version.writer_id()) {
+        return true;
+    }
+    const auto reader = event_readers_.find(node);
+    if (reader != event_readers_.end() &&
+        version.writer_id() != reader->second->writer_id) {
+        return false;
+    }
+    auto& previous = parameter_versions_[name];
+    // A snapshot may be retried at the same revision after backpressure.
+    if (previous.writer_id() == version.writer_id() &&
+        (version.revision() < previous.revision() ||
+         (is_event && version.revision() == previous.revision()))) {
+        return false;
+    }
+    previous = version;
+    return true;
+}
+
+void AutolinkControl::DrainParameterEvents(std::vector<ControlReply>* notices) {
+    std::deque<ParameterEventRecord> pending;
+    {
+        std::lock_guard<std::mutex> lock(control_events_->mutex);
+        pending.swap(control_events_->pending);
+        control_events_->bytes = 0;
+    }
+    StagedParameterValues staged;
+    for (const auto& record : pending) {
+        const auto& source = record.source;
+        const auto& event = record.event;
+        const auto reader = event_readers_.find(source->node);
+        if (reader == event_readers_.end() || reader->second != source ||
+            (!event->has_updated() && !event->has_removed())) {
+            continue;
+        }
+        const auto& local_name = event->has_updated() ? event->updated().name()
+                                                       : event->removed().value();
+        if (local_name.empty() ||
+            source->node.size() + 1 + local_name.size() > kMaxParameterNameBytes) {
+            continue;
+        }
+        auto name = source->node + "/" + local_name;
+        const auto route = parameter_watch_nodes_.find(name);
+        if (route == parameter_watch_nodes_.end() ||
+            route->second != source->node ||
+            !ObserveParameterVersion(name, source->node, event->version(), true)) {
+            continue;
+        }
+        NotifyParameterWrite(
+            name, event->has_updated() ? &event->updated() : nullptr, notices,
+            staged);
+        if (!event->version().writer_id()) {
+            legacy_parameter_changes_[name] = ++parameter_change_sequence_;
+        }
+    }
+}
+
+std::vector<ControlReply> AutolinkControl::DrainEvents() {
+    std::vector<ControlReply> notices;
+    std::optional<ParameterPollResult> result;
+    bool services_changed;
+    {
+        std::lock_guard<std::mutex> lock(control_events_->mutex);
+        result.swap(control_events_->poll_result);
+        services_changed = std::exchange(control_events_->services_changed, false);
+    }
+    if (services_changed) {
+        std::lock_guard<std::mutex> lock(service_catalog_mutex_);
+        next_service_list_refresh_ = {};
+        if (!clients_.empty()) {
+            RefreshServices();
+            service_topology_refreshes_.fetch_add(1, std::memory_order_relaxed);
+            AppendServiceNotices(&notices);
+        }
+    }
+    DrainParameterEvents(&notices);
+    if (result) {
+        ApplyParameterPoll(*result, &notices);
+    }
+    return notices;
+}
 
 Json AutolinkControl::ChangePublications(ClientState& client,
                                          const Json& request, bool advertise) {
@@ -740,7 +1155,8 @@ const char* AutolinkControl::AddPublication(ClientState& client, uint32_t id,
     auto topic = common::GlobalData::CanonicalChannelName(
         topic_field->get_ref<const std::string&>());
     if (!publish_.Allows(topic) || EndsWith(topic, SRV_CHANNEL_REQ_SUFFIX) ||
-        EndsWith(topic, SRV_CHANNEL_RES_SUFFIX)) {
+        EndsWith(topic, SRV_CHANNEL_RES_SUFFIX) ||
+        EndsWith(topic, PARAMETER_EVENT_CHANNEL_SUFFIX)) {
         return "Publication topic is not allowed";
     }
     const auto encoding = request.value("encoding", "protobuf");
@@ -761,7 +1177,7 @@ const char* AutolinkControl::AddPublication(ClientState& client, uint32_t id,
     for (const auto& role : endpoints) {
         if (!role.message_type().empty() && role.message_type() != kRawType &&
             (schema.type.empty() || role.message_type() != type)) {
-            return "Publication schema conflicts with channel endpoints";
+            return kPublicationSchemaConflict;
         }
     }
     auto codec =
@@ -814,8 +1230,44 @@ const char* AutolinkControl::AddPublication(ClientState& client, uint32_t id,
         return "Cannot create the channel writer";
     }
     client.publications.emplace(
-        id, Publication{encoding, std::move(codec), std::move(writer)});
+        id, Publication{encoding, type, std::move(codec), std::move(writer)});
     return nullptr;
+}
+
+const char* AutolinkControl::CheckPublicationTopology(
+    Publication& publication) const {
+    const auto revision =
+        publication_topology_revision_->load(std::memory_order_acquire);
+    if (publication.checked_revision != revision) {
+        const auto endpoints =
+            TopicEndpoints(publication.writer->GetChannelName());
+        std::set<std::string_view> checked;
+        publication.compatible = std::all_of(
+            endpoints.begin(), endpoints.end(), [&](const auto& role) {
+                const auto& type = role.message_type();
+                if (type.empty() || type == kRawType) {
+                    return true;
+                }
+                if (type != publication.type || !publication.codec) {
+                    return false;
+                }
+                const auto& description = role.proto_desc();
+                if (description.empty() ||
+                    description == publication.codec->Description() ||
+                    !checked.insert(description).second) {
+                    return true;
+                }
+                const auto current = ProtobufSchema::Create(type, description);
+                return current &&
+                       publication.codec->MatchesInlineDefinition(*current);
+            });
+        publication.checked_revision = revision;
+    }
+    if (publication_topology_revision_->load(std::memory_order_acquire) !=
+        revision) {
+        return "Channel topology changed during publication. Retry the request.";
+    }
+    return publication.compatible ? nullptr : kPublicationSchemaConflict;
 }
 
 Json AutolinkControl::Publish(ClientState& client, const Json& request,
@@ -832,7 +1284,7 @@ Json AutolinkControl::Publish(ClientState& client, const Json& request,
     if (it == client.publications.end()) {
         return Error("Channel was not advertised by this client");
     }
-    const auto& publication = it->second;
+    auto& publication = it->second;
     std::string bytes;
     if (publication.encoding == "json") {
         const auto json = request.contains("value") ? request["value"].dump()
@@ -861,18 +1313,9 @@ Json AutolinkControl::Publish(ClientState& client, const Json& request,
             (!raw && !publication.codec->Validate(bytes))) {
             return Error(invalid);
         }
-        if (raw) {
-            const auto endpoints =
-                TopicEndpoints(publication.writer->GetChannelName());
-            if (std::any_of(endpoints.begin(), endpoints.end(),
-                            [](const auto& role) {
-                                return !role.message_type().empty() &&
-                                       role.message_type() != kRawType;
-                            })) {
-                return Error(
-                    "Publication schema conflicts with channel endpoints");
-            }
-        }
+    }
+    if (const auto* error = CheckPublicationTopology(publication)) {
+        return Error(error);
     }
     auto payload = std::make_shared<RawMessage>();
     payload->message = std::move(bytes);
@@ -915,20 +1358,32 @@ void AutolinkControl::RefreshServices() {
             continue;
         }
         auto source = FindServiceSchemas(name);
+        if (server.id() && !source.providers.count(server.id())) {
+            // Service and channel discovery can arrive in either order.
+            source = {};
+        }
         auto old = service_catalog_.find(name);
+        std::shared_ptr<const ProtobufSchema> request;
+        std::shared_ptr<const ProtobufSchema> response;
         if (old != service_catalog_.end()) {
-            if (SameServiceSchemas(source, old->second.source)) {
+            if (SameService(source, old->second.source)) {
                 continue;
+            }
+            if (SameServiceSchemas(source, old->second.source)) {
+                request = old->second.request;
+                response = old->second.response;
             }
             erase_service(old);
         }
         if (next_service_id_ == 0) {
             continue;
         }
-        auto request =
-            ProtobufSchema::Create(source.request.type, source.request.desc);
-        auto response =
-            ProtobufSchema::Create(source.response.type, source.response.desc);
+        if (!request) {
+            request =
+                ProtobufSchema::Create(source.request.type, source.request.desc);
+            response =
+                ProtobufSchema::Create(source.response.type, source.response.desc);
+        }
         if (!request || !response) {
             continue;
         }
@@ -987,6 +1442,7 @@ Json AutolinkControl::ListServices(const Json& request) {
         return Error("Invalid service catalog limit");
     }
     // Consecutive pages can share a discovery scan. Calls still verify schemas.
+    std::lock_guard<std::mutex> lock(service_catalog_mutex_);
     if (Clock::now() >= next_service_list_refresh_) {
         RefreshServices();
     }
@@ -1021,19 +1477,17 @@ Json AutolinkControl::CallService(const Json& request, std::string binary,
     }
     const bool is_binary = request.value("binary", false);
     std::string name;
-    const ServiceEntry* advertised = nullptr;
     uint32_t service_id = 0;
     uint32_t call_id = 0;
     if (is_binary) {
         service_id = request.at("serviceId").get<uint32_t>();
         call_id = request.at("callId").get<uint32_t>();
+        std::lock_guard<std::mutex> lock(service_catalog_mutex_);
         const auto indexed = advertised_services_.find(service_id);
         if (indexed == advertised_services_.end()) {
             return Error("Service ID is no longer advertised");
         }
-        const auto entry = indexed->second;
-        name = entry->first;
-        advertised = &entry->second;
+        name = indexed->second->first;
     } else {
         name = request.at("service").get<std::string>();
     }
@@ -1042,22 +1496,44 @@ Json AutolinkControl::CallService(const Json& request, std::string binary,
         failure["message"] = "Service is not allowed";
         return failure;
     }
-    if (!advertised) {
-        auto entry = service_catalog_.find(name);
-        if (entry == service_catalog_.end()) {
-            RefreshServices();
-            entry = service_catalog_.find(name);
+    const auto manager = service_discovery::TopologyManager::Instance()
+                             ->service_manager();
+    const auto& topology_revision = control_events_->service_topology_revision;
+    const auto observed_revision = topology_revision.load(std::memory_order_acquire);
+    if (!manager->HasService(name)) {
+        failure["message"] = "Service is no longer available";
+        return failure;
+    }
+    const auto current = FindServiceSchemas(name);
+    std::shared_ptr<const ProtobufSchema> request_codec;
+    std::shared_ptr<const ProtobufSchema> response_codec;
+    {
+        std::lock_guard<std::mutex> lock(service_catalog_mutex_);
+        ServiceCatalog::const_iterator entry = service_catalog_.find(name);
+        if (is_binary) {
+            const auto indexed = advertised_services_.find(service_id);
+            if (indexed == advertised_services_.end()) {
+                return Error("Service ID is no longer advertised");
+            }
+            entry = indexed->second;
+        } else {
+            if (entry == service_catalog_.end() ||
+                !SameService(current, entry->second.source)) {
+                RefreshServices();
+                entry = service_catalog_.find(name);
+            }
+            if (entry == service_catalog_.end()) {
+                failure["message"] = "Request or response schema is unavailable";
+                return failure;
+            }
         }
-        if (entry == service_catalog_.end()) {
-            failure["message"] = "Request or response schema is unavailable";
+        if (!SameService(current, entry->second.source)) {
+            failure["message"] =
+                "Service provider or schema has changed. Refresh the service catalog.";
             return failure;
         }
-        advertised = &entry->second;
-    }
-    if (!SameServiceSchemas(FindServiceSchemas(name), advertised->source)) {
-        failure["message"] =
-            "Service schema has changed; refresh the service catalog";
-        return failure;
+        request_codec = entry->second.request;
+        response_codec = entry->second.response;
     }
     const auto encoding = request.value("encoding", "json");
     std::string bytes;
@@ -1065,7 +1541,7 @@ Json AutolinkControl::CallService(const Json& request, std::string binary,
     if (encoding == "json") {
         const auto json =
             is_binary ? std::move(binary) : request.at("value").dump();
-        valid = advertised->request->EncodeJson(json, &bytes) &&
+        valid = request_codec->EncodeJson(json, &bytes) &&
                 bytes.size() <= kMaxPayloadBytes;
     } else if (encoding == "protobuf") {
         if (is_binary) {
@@ -1076,7 +1552,7 @@ Json AutolinkControl::CallService(const Json& request, std::string binary,
                 request.at("data").get_ref<const std::string&>(), &bytes);
         }
         valid = valid && bytes.size() <= kMaxPayloadBytes &&
-                advertised->request->Validate(bytes);
+                request_codec->Validate(bytes);
     }
     if (!valid) {
         failure["message"] = "Invalid service request";
@@ -1085,10 +1561,41 @@ Json AutolinkControl::CallService(const Json& request, std::string binary,
     auto native_request = std::make_shared<RawMessage>();
     native_request->message = std::move(bytes);
     bool timed_out = false;
+    const auto provider_matches = [&] {
+        if (!manager->HasService(name)) {
+            return false;
+        }
+        if (is_binary) {
+            std::lock_guard<std::mutex> lock(service_catalog_mutex_);
+            if (!advertised_services_.count(service_id)) {
+                return false;
+            }
+        }
+        const auto revision = topology_revision.load(std::memory_order_acquire);
+        if (revision == observed_revision) {
+            return true;
+        }
+        return SameService(current, FindServiceSchemas(name)) &&
+               revision == topology_revision.load(std::memory_order_acquire);
+    };
+    bool dispatch_checked = false;
+    bool dispatch_rejected = false;
+    const auto can_dispatch = [&] {
+        dispatch_checked = true;
+        dispatch_rejected = !provider_matches();
+        return !dispatch_rejected;
+    };
     const auto response = Call<RawMessage, RawMessage>(
-        node_, name, std::move(native_request), deadline, &timed_out, cancelled);
+        node_, name, std::move(native_request), deadline, &timed_out, cancelled,
+        can_dispatch);
     if (cancelled && cancelled->load(std::memory_order_relaxed)) {
         return {};
+    }
+    if (dispatch_rejected || (!dispatch_checked && !provider_matches())) {
+        failure["reason"] = "serviceChanged";
+        failure["message"] =
+            "Service provider or schema changed before dispatch. Refresh the service catalog.";
+        return failure;
     }
     if (!response || response->message.size() > kMaxPayloadBytes) {
         if (!response && (timed_out || Clock::now() >= deadline)) {
@@ -1101,8 +1608,8 @@ Json AutolinkControl::CallService(const Json& request, std::string binary,
     std::string json;
     const bool response_valid =
         encoding == "json"
-            ? advertised->response->DecodeJson(response->message, &json)
-            : advertised->response->Validate(response->message);
+            ? response_codec->DecodeJson(response->message, &json)
+            : response_codec->Validate(response->message);
     if (!response_valid) {
         failure["message"] = "Cannot decode service response";
         return failure;
@@ -1135,6 +1642,7 @@ Json AutolinkControl::CallService(const Json& request, std::string binary,
 
 Json AutolinkControl::FetchAsset(const Json& request,
                                  const std::atomic<bool>& cancelled,
+                                 const std::function<bool(size_t)>& can_read,
                                  std::string* binary_reply) const {
     if (cancelled.load(std::memory_order_relaxed)) {
         return {};
@@ -1157,6 +1665,9 @@ Json AutolinkControl::FetchAsset(const Json& request,
         valid_uri ? uri_field->get_ref<const std::string&>() : empty_uri;
     const auto offset = request.find("offset");
     const auto length = request.find("length");
+    const auto metadata = request.find("metadataOnly");
+    const bool metadata_only = metadata != request.end() &&
+                               metadata->is_boolean() && metadata->get<bool>();
     const auto precondition = request.find("ifVersion");
     std::string_view if_version;
     if (precondition != request.end() && precondition->is_string()) {
@@ -1175,10 +1686,18 @@ Json AutolinkControl::FetchAsset(const Json& request,
     std::string error;
     std::string version;
     uint64_t total_size = 0;
+    const auto can_read_payload = [&](size_t size) {
+        // The JSON envelope is accounted for when the actual frame is queued.
+        return can_read(request_id ? bytes.size() + size : 4 * ((size + 2) / 3));
+    };
     if (root_.Get() < 0) {
         error = "Asset access is disabled";
     } else if (!valid_uri) {
         error = "Expected an asset URI string";
+    } else if (metadata != request.end() && !metadata->is_boolean()) {
+        error = "Expected a boolean metadataOnly flag";
+    } else if (metadata_only && (ranged || request_id)) {
+        error = "Asset metadata requires a JSON request without a byte range";
     } else if (ranged && !range) {
         error = "Invalid asset byte range";
     } else if (precondition != request.end() &&
@@ -1190,7 +1709,8 @@ Json AutolinkControl::FetchAsset(const Json& request,
         error = kAssetUnavailable;
     } else if (const auto* failure =
                    ReadAsset(root_.Get(), uri, range, if_version, cancelled,
-                             &total_size, &version, &bytes)) {
+                             can_read_payload, &total_size, &version,
+                             metadata_only ? nullptr : &bytes)) {
         error = failure;
     }
     if (cancelled.load(std::memory_order_relaxed)) {
@@ -1205,12 +1725,16 @@ Json AutolinkControl::FetchAsset(const Json& request,
     Json response{{"op", "fetchAssetResponse"},
                   {"uri", uri},
                   {"ok", ok},
-                  {"data", ok ? Base64Encode(bytes) : ""},
                   {"message", error}};
+    if (!metadata_only) {
+        response["data"] = ok ? Base64Encode(bytes) : "";
+    }
     if (ok) {
         response["version"] = std::move(version);
         if (range) {
             response["offset"] = range->offset;
+        }
+        if (range || metadata_only) {
             response["totalSize"] = total_size;
         }
     }
@@ -1298,7 +1822,8 @@ bool AutolinkControl::VisitParameters(
             }
             const auto name = node + "/" + value.name();
             if (parameters_.Allows(name) &&
-                (names.empty() || names.count(name)) && !visit(name, value)) {
+                (names.empty() || names.count(name)) &&
+                ParameterNode(nodes, name) == node && !visit(name, value)) {
                 return false;
             }
         }
@@ -1364,6 +1889,7 @@ Json AutolinkControl::SetParameters(const Json& request,
     deadline = std::min(deadline, Clock::now() + kParameterBatchBudget);
     const auto nodes = FindParameterNodes();
     auto results = Json::array();
+    StagedParameterValues staged;
     for (const auto& item : entries) {
         const auto name = item.at("name").get<std::string>();
         auto node = ParameterNode(nodes, name);
@@ -1392,8 +1918,11 @@ Json AutolinkControl::SetParameters(const Json& request,
                 }
             }
             ok = response && response->value();
-            if (ok) {
-                NotifyParameterWrite(name, value.get(), notices);
+            if (ok && !event_readers_.count(node)) {
+                if (parameter_watch_nodes_.count(name)) {
+                    legacy_parameter_changes_[name] = ++parameter_change_sequence_;
+                }
+                NotifyParameterWrite(name, value.get(), notices, staged);
             }
         }
         results.push_back({{"name", name}, {"ok", ok}});
@@ -1403,8 +1932,8 @@ Json AutolinkControl::SetParameters(const Json& request,
 
 void AutolinkControl::NotifyParameterWrite(
     const std::string& name, const proto::Param* value,
-    std::vector<ControlReply>* notices) {
-    std::shared_ptr<const Json> updated;
+    std::vector<ControlReply>* notices, StagedParameterValues& staged) {
+    ParameterValue updated;
     std::shared_ptr<const std::string> payload;
     for (auto& [id, client] : clients_) {
         const auto watch = client.watched.find(name);
@@ -1416,14 +1945,19 @@ void AutolinkControl::NotifyParameterWrite(
                               : Json{{"name", name}, {"value", nullptr}};
             updated = std::make_shared<const Json>(std::move(item));
         }
-        if (watch->second && *watch->second == *updated) {
+        auto& previous = watch->second;
+        auto& latest = staged.try_emplace(&previous, previous).first->second;
+        if (latest && *latest == *updated) {
             continue;
         }
         if (!payload) {
             payload = ParameterUpdatePayload(Json::array({*updated}));
         }
-        notices->push_back({id, payload});
-        watch->second = updated;
+        // The same worker admits these notices before changing subscriptions.
+        notices->push_back({id, payload, [slot = &previous, updated] {
+                                *slot = updated;
+                            }});
+        latest = updated;
     }
 }
 
@@ -1487,6 +2021,9 @@ Json AutolinkControl::WatchParameters(ClientState& client, const Json& request,
             }
         }
     }
+    if (!accepted.empty()) {
+        RefreshParameterEventReaders(FindParameterNodes());
+    }
     return {{"op", "parameterSubscriptions"},
             {"parameterNames", std::move(accepted)},
             {"partial", !complete}};
@@ -1497,8 +2034,12 @@ Json AutolinkControl::Handle(ClientId id, const Json& request,
                              const std::atomic<bool>* cancelled,
                              std::string* binary_reply,
                              std::vector<ControlReply>* notices) {
-    auto& client = clients_[id];
     const auto& op = request.at("op").get_ref<const std::string&>();
+    if (op == "callService") {
+        return CallService(request, std::move(binary), deadline, cancelled,
+                           binary_reply);
+    }
+    auto& client = clients_[id];
     if (op == "advertise" || op == "unadvertise") {
         return ChangePublications(client, request, op == "advertise");
     }
@@ -1507,10 +2048,6 @@ Json AutolinkControl::Handle(ClientId id, const Json& request,
     }
     if (op == "listServices") {
         return ListServices(request);
-    }
-    if (op == "callService") {
-        return CallService(request, std::move(binary), deadline, cancelled,
-                           binary_reply);
     }
     if (op == "getParameters") {
         return GetParameters(request, deadline, cancelled);
@@ -1538,200 +2075,243 @@ void AutolinkControl::PruneClients(
     }
 }
 
-std::vector<ControlReply> AutolinkControl::Poll(
+void AutolinkControl::AppendServiceNotices(std::vector<ControlReply>* notices) {
+    struct ServiceNotices {
+        std::shared_ptr<const std::string> removed;
+        std::shared_ptr<const std::string> added;
+        std::vector<uint32_t> removed_ids;
+        std::vector<uint32_t> added_ids;
+        bool removals_incomplete = false;
+    };
+    std::map<std::set<uint32_t>, std::shared_ptr<ServiceNotices>>
+        payloads_by_catalog;
+    for (auto& [id, client] : clients_) {
+        if (client.service_catalog_revision == service_catalog_revision_) {
+            continue;
+        }
+        auto& announced = client.announced_services;
+        const auto [entry, first] =
+            payloads_by_catalog.try_emplace(announced);
+        auto& cached = entry->second;
+        if (first) {
+            cached = std::make_shared<ServiceNotices>();
+            auto& payloads = *cached;
+            for (const auto old : announced) {
+                if (!advertised_services_.count(old)) {
+                    if (payloads.removed_ids.size() ==
+                        kServiceRemovalPageLimit) {
+                        payloads.removals_incomplete = true;
+                        break;
+                    }
+                    payloads.removed_ids.push_back(old);
+                }
+            }
+            if (!payloads.removed_ids.empty()) {
+                payloads.removed = std::make_shared<const std::string>(Json{
+                    {"op", "unadvertiseServices"},
+                    {"serviceIds", payloads.removed_ids}}.dump());
+            }
+            auto added = Json::array();
+            size_t bytes = 0;
+            for (const auto& [service_id, entry] : advertised_services_) {
+                if (payloads.removals_incomplete) {
+                    break;
+                }
+                if (announced.count(service_id)) {
+                    continue;
+                }
+                const auto& service = entry->second;
+                if (!added.empty() &&
+                    bytes + service.description_bytes + 1 >
+                        kServicePageTarget) {
+                    break;
+                }
+                added.push_back(service.description);
+                payloads.added_ids.push_back(service_id);
+                bytes += service.description_bytes + 1;
+            }
+            if (!added.empty()) {
+                payloads.added = std::make_shared<const std::string>(Json{
+                    {"op", "advertiseServices"},
+                    {"services", std::move(added)}}.dump());
+            }
+        }
+        if (!cached->removed && !cached->added) {
+            client.service_catalog_revision = service_catalog_revision_;
+            continue;
+        }
+        notices->push_back({
+            id, cached->removed ? cached->removed : cached->added,
+            [this, id, payloads = cached, revision = service_catalog_revision_,
+             advertised_count = advertised_services_.size()] {
+                const auto it = clients_.find(id);
+                if (it == clients_.end()) {
+                    return;
+                }
+                auto& state = it->second;
+                for (const auto removed : payloads->removed_ids) {
+                    state.announced_services.erase(removed);
+                }
+                state.announced_services.insert(payloads->added_ids.begin(),
+                                                payloads->added_ids.end());
+                if (!payloads->removals_incomplete &&
+                    state.announced_services.size() == advertised_count) {
+                    state.service_catalog_revision = revision;
+                }
+            },
+            cached->removed ? cached->added : nullptr,
+            PollNoticeKind::ServiceCatalog});
+    }
+}
+
+std::vector<ControlReply> AutolinkControl::PollServiceCatalog(
     const std::unordered_set<ClientId>& connected) {
     std::vector<ControlReply> notices;
     if (services_.Enabled() && !connected.empty()) {
-        RefreshServices();
-        struct ServiceNotices {
-            std::shared_ptr<const std::string> removed;
-            std::shared_ptr<const std::string> added;
-            std::vector<uint32_t> removed_ids;
-            std::vector<uint32_t> added_ids;
-            bool removals_incomplete = false;
-        };
-        std::map<std::set<uint32_t>, std::shared_ptr<ServiceNotices>>
-            payloads_by_catalog;
         for (const auto id : connected) {
-            auto& client = clients_[id];
-            if (client.service_catalog_revision == service_catalog_revision_) {
-                continue;
-            }
-            auto& announced = client.announced_services;
-            const auto [entry, first] =
-                payloads_by_catalog.try_emplace(announced);
-            auto& cached = entry->second;
-            if (first) {
-                cached = std::make_shared<ServiceNotices>();
-                auto& payloads = *cached;
-                for (const auto old : announced) {
-                    if (!advertised_services_.count(old)) {
-                        if (payloads.removed_ids.size() ==
-                            kServiceRemovalPageLimit) {
-                            payloads.removals_incomplete = true;
-                            break;
-                        }
-                        payloads.removed_ids.push_back(old);
-                    }
-                }
-                if (!payloads.removed_ids.empty()) {
-                    payloads.removed = std::make_shared<const std::string>(Json{
-                        {"op", "unadvertiseServices"},
-                        {"serviceIds", payloads.removed_ids}}.dump());
-                }
-                auto added = Json::array();
-                size_t bytes = 0;
-                for (const auto& [service_id, entry] : advertised_services_) {
-                    if (payloads.removals_incomplete) {
-                        break;
-                    }
-                    if (announced.count(service_id)) {
-                        continue;
-                    }
-                    const auto& service = entry->second;
-                    if (!added.empty() &&
-                        bytes + service.description_bytes + 1 >
-                            kServicePageTarget) {
-                        break;
-                    }
-                    added.push_back(service.description);
-                    payloads.added_ids.push_back(service_id);
-                    bytes += service.description_bytes + 1;
-                }
-                if (!added.empty()) {
-                    payloads.added = std::make_shared<const std::string>(Json{
-                        {"op", "advertiseServices"},
-                        {"services", std::move(added)}}.dump());
-                }
-            }
-            if (!cached->removed && !cached->added) {
-                client.service_catalog_revision = service_catalog_revision_;
-                continue;
-            }
-            notices.push_back({
-                id, cached->removed ? cached->removed : cached->added,
-                [this, id, payloads = cached] {
-                    const auto it = clients_.find(id);
-                    if (it == clients_.end()) {
-                        return;
-                    }
-                    auto& state = it->second;
-                    for (const auto removed : payloads->removed_ids) {
-                        state.announced_services.erase(removed);
-                    }
-                    state.announced_services.insert(payloads->added_ids.begin(),
-                                                    payloads->added_ids.end());
-                    if (!payloads->removals_incomplete &&
-                        state.announced_services.size() ==
-                            advertised_services_.size()) {
-                        state.service_catalog_revision = service_catalog_revision_;
-                    }
-                },
-                cached->removed ? cached->added : nullptr,
-                PollNoticeKind::ServiceCatalog});
+            clients_.try_emplace(id);
         }
+        std::lock_guard<std::mutex> lock(service_catalog_mutex_);
+        if (Clock::now() >= next_service_list_refresh_) {
+            RefreshServices();
+        }
+        AppendServiceNotices(&notices);
     }
+    return notices;
+}
+
+std::vector<ControlReply> AutolinkControl::Poll(
+    const std::unordered_set<ClientId>& connected) {
+    auto notices = PollServiceCatalog(connected);
     if (std::none_of(clients_.begin(), clients_.end(), [&](const auto& client) {
             return connected.count(client.first) && !client.second.watched.empty();
         })) {
+        if (!event_readers_.empty() || !parameter_watch_nodes_.empty()) {
+            RefreshParameterEventReaders({});
+        }
         return notices;
     }
-    const auto nodes = FindParameterNodes();
-    struct WatchedParameter {
-        std::string node;
-        std::shared_ptr<const Json> value;
-    };
-    std::map<std::string, WatchedParameter> watched;
-    // An empty value indicates that the node has multiple distinct watches.
-    std::map<std::string, std::string> watched_nodes;
-    for (const auto& [id, client] : clients_) {
-        if (!connected.count(id)) {
-            continue;
+    RefreshParameterEventReaders(FindParameterNodes());
+    StartParameterPoll();
+    return notices;
+}
+
+void AutolinkControl::StartParameterPoll() {
+    if (parameter_poll_worker_.valid()) {
+        if (parameter_poll_worker_.wait_for(0ms) != std::future_status::ready) {
+            return;
         }
-        for (const auto& watch : client.watched) {
-            const auto& name = watch.first;
-            auto [entry, added] = watched.try_emplace(name);
-            if (added) {
-                entry->second.node = ParameterNode(nodes, name);
-                if (!entry->second.node.empty()) {
-                    const auto [target, first] =
-                        watched_nodes.try_emplace(entry->second.node, name);
-                    if (!first) {
-                        target->second.clear();
-                    }
-                }
+        parameter_poll_worker_.get();
+    }
+    {
+        std::lock_guard<std::mutex> lock(control_events_->mutex);
+        if (control_events_->poll_result) {
+            return;
+        }
+    }
+    // An empty parameter name means the node needs a list read.
+    std::map<std::string, std::string> watched_nodes;
+    for (const auto& [name, node] : parameter_watch_nodes_) {
+        if (!node.empty()) {
+            const auto [target, first] = watched_nodes.try_emplace(node, name);
+            if (!first) {
+                target->second.clear();
             }
         }
     }
-    struct ParameterBatch {
-        std::shared_ptr<proto::Param> single;
-        std::shared_ptr<proto::Params> list;
-    };
-    std::vector<ParameterBatch> batches;
-    std::set<std::string> refreshed;
-    std::map<std::string, const proto::Param*> latest;
+    std::vector<std::pair<std::string, std::string>> targets;
     auto next = watched_nodes.upper_bound(last_watch_node_);
-    const auto budget_end = Clock::now() + kParameterPollBudget;
     const auto max_nodes =
         std::min(watched_nodes.size(), kParameterPollNodesPerRound);
-    for (size_t i = 0; i < max_nodes && Clock::now() < budget_end; ++i, ++next) {
+    for (size_t i = 0; i < max_nodes; ++i, ++next) {
         if (next == watched_nodes.end()) {
             next = watched_nodes.begin();
         }
-        const auto& target = next->first;
-        last_watch_node_ = target;
-        const auto deadline =
-            max_nodes > 1
-                ? std::min(budget_end, Clock::now() + kParameterPollNodeBudget)
-                : budget_end;
-        auto& batch = batches.emplace_back();
-        if (!next->second.empty()) {
-            batch.single = ReadParameter(target, next->second, deadline);
-        }
-        if (batch.single) {
-            refreshed.insert(target);
-            if (!batch.single->name().empty()) {
-                latest.emplace(next->second, batch.single.get());
+        targets.emplace_back(next->first, next->second);
+    }
+    parameter_poll_worker_ = std::async(
+        std::launch::async,
+        [this, targets = std::move(targets), start = parameter_change_sequence_] {
+            ParameterPollResult result;
+            result.start_change = start;
+            const auto budget_end = Clock::now() + kParameterPollBudget;
+            for (const auto& [node, name] : targets) {
+                if (Clock::now() >= budget_end ||
+                    parameter_poll_cancelled_.load(std::memory_order_relaxed)) {
+                    break;
+                }
+                const auto deadline = targets.size() > 1
+                    ? std::min(budget_end, Clock::now() + kParameterPollNodeBudget)
+                    : budget_end;
+                auto& batch = result.batches.emplace_back();
+                batch.node = node;
+                batch.name = name;
+                if (!name.empty()) {
+                    batch.single =
+                        ReadParameter(node, name, deadline, &parameter_poll_cancelled_);
+                }
+                if (!batch.single) {
+                    batch.list =
+                        ReadParameters(node, deadline, &parameter_poll_cancelled_);
+                }
             }
-        } else if ((batch.list = ReadParameters(target, deadline))) {
-            refreshed.insert(target);
+            std::lock_guard<std::mutex> lock(control_events_->mutex);
+            control_events_->poll_result.emplace(std::move(result));
+            if (control_events_->wakeup) {
+                control_events_->wakeup();
+            }
+        });
+}
+
+void AutolinkControl::ApplyParameterPoll(const ParameterPollResult& result,
+                                         std::vector<ControlReply>* notices) {
+    if (!result.batches.empty()) {
+        last_watch_node_ = result.batches.back().node;
+    }
+    struct WatchedParameter {
+        const proto::Param* latest = nullptr;
+        const proto::ParameterVersion* version = nullptr;
+        std::shared_ptr<const Json> value;
+        size_t bytes = 0;
+    };
+    std::map<std::string, WatchedParameter> watched;
+    for (const auto& [name, node] : parameter_watch_nodes_) {
+        if (node.empty()) {
+            watched.try_emplace(name);
+        }
+    }
+    for (const auto& batch : result.batches) {
+        if (batch.single) {
+            const auto route = parameter_watch_nodes_.find(batch.name);
+            if (route != parameter_watch_nodes_.end() && route->second == batch.node) {
+                auto& sample = watched[batch.name];
+                sample.version = &batch.single->version();
+                sample.latest = batch.single->name().empty() ? nullptr
+                                                             : batch.single.get();
+            }
+        } else if (batch.list) {
+            for (const auto& [name, node] : parameter_watch_nodes_) {
+                if (node == batch.node) {
+                    watched[name].version = &batch.list->version();
+                }
+            }
             for (const auto& param : batch.list->param()) {
-                auto name = target + "/" + param.name();
-                if (watched.count(name)) {
-                    latest.emplace(std::move(name), &param);
+                const auto name = batch.node + "/" + param.name();
+                const auto sample = watched.find(name);
+                if (sample != watched.end() &&
+                    sample->second.version == &batch.list->version()) {
+                    sample->second.latest = &param;
                 }
             }
         }
     }
     for (auto& [id, client] : clients_) {
-        if (!connected.count(id)) {
-            continue;
-        }
         auto updates = Json::array();
         std::vector<std::pair<std::string, std::shared_ptr<const Json>>> accepted;
-        for (auto& [name, previous] : client.watched) {
-            auto& current = watched.at(name);
-            if (!current.node.empty() && !refreshed.count(current.node)) {
-                continue;
-            }
-            if (!current.value) {
-                const auto found = latest.find(name);
-                auto value = found == latest.end()
-                                 ? Json{{"name", name}, {"value", nullptr}}
-                                 : EncodeParameter(name, *found->second).item;
-                current.value =
-                    previous && *previous == value
-                        ? previous
-                        : std::make_shared<const Json>(std::move(value));
-            }
-            if (current.value != previous &&
-                (!previous || *current.value != *previous)) {
-                updates.push_back(*current.value);
-                accepted.emplace_back(name, current.value);
-            }
-        }
-        if (!updates.empty()) {
-            notices.push_back({
+        // Allow for the fixed envelope and one comma per entry.
+        size_t page_bytes = 64;
+        const auto flush_page = [&] {
+            notices->push_back({
                 id, ParameterUpdatePayload(std::move(updates)),
                 [this, id, accepted = std::move(accepted)]() mutable {
                     const auto client = clients_.find(id);
@@ -1745,9 +2325,60 @@ std::vector<ControlReply> AutolinkControl::Poll(
                         }
                     }
                 }});
+            updates = Json::array();
+            accepted.clear();
+            page_bytes = 64;
+        };
+        for (auto& [name, previous] : client.watched) {
+            const auto found = watched.find(name);
+            if (found == watched.end()) {
+                continue;
+            }
+            auto& current = found->second;
+            const auto change = legacy_parameter_changes_.find(name);
+            if (change != legacy_parameter_changes_.end() &&
+                change->second > result.start_change &&
+                (!current.version || !current.version->writer_id())) {
+                continue;
+            }
+            if (current.version &&
+                !ObserveParameterVersion(name, parameter_watch_nodes_.at(name),
+                                         *current.version, false)) {
+                continue;
+            }
+            if (!current.value) {
+                EncodedParameter encoded;
+                if (!current.latest) {
+                    encoded.item = {{"name", name}, {"value", nullptr}};
+                    encoded.bytes = encoded.item
+                                        .dump(-1, ' ', false,
+                                              Json::error_handler_t::replace)
+                                        .size();
+                } else {
+                    encoded = EncodeParameter(name, *current.latest);
+                }
+                current.bytes = encoded.bytes;
+                current.value =
+                    previous && *previous == encoded.item
+                        ? previous
+                        : std::make_shared<const Json>(std::move(encoded.item));
+            }
+            if (current.value != previous &&
+                (!previous || *current.value != *previous)) {
+                const auto cost = current.bytes + 1;
+                if (!updates.empty() &&
+                    page_bytes + cost > kParameterUpdatePageTarget) {
+                    flush_page();
+                }
+                page_bytes += cost;
+                updates.push_back(*current.value);
+                accepted.emplace_back(name, current.value);
+            }
+        }
+        if (!updates.empty()) {
+            flush_page();
         }
     }
-    return notices;
 }
 
 }  // namespace

@@ -1,228 +1,366 @@
 # Autolink WebSocket Bridge
 
-Bridge 把 Autolink 的实时话题、连接图和交互接口提供给独立调试客户端。服务端使用 CivetWeb、nlohmann/json 和 Autolink 原生接口。连接路径为 `/`。`--protocol` 二选一：默认 `autolink` 只接受 `autolink.websocket.v1`，`foxglove` 只接受 `foxglove.websocket.v1`。`foxglove` 时，点云、图像、激光、地图、坐标、路径、位姿和 Marker 会转成 `bridge/proto` 里的 protobuf 再公告，其余话题仍按原来的编码发出。
+Bridge 把 Autolink 的话题、连接图、服务、参数和资源提供给 WebSocket 客户端。默认监听 `ws://127.0.0.1:8765/`，路径为 `/`，子协议为 `autolink.websocket.v1`。连接后先读 `serverInfo.capabilities`，只调用服务端实际开放的操作。
 
 ## 启动
 
-`autolink bridge` 与 `autolink_bridge` 链接同一个桥接实现并使用同一组参数。CMake 中可保留 `AUTOLINK_BUILD_TOOLS=ON` 并设置 `AUTOLINK_BUILD_CLI=OFF`，只启用独立 Bridge 工具，配置时无需查找 Curses。Bazel 可直接使用 `//:autolink_bridge`。两种构建方式都用宿主机的 `patch` 命令从固定版本的 CivetWeb 生成接收和发送受限的源码。默认只在 `127.0.0.1:8765` 开放话题订阅和连接图。
+`autolink bridge` 与 `autolink_bridge` 共用同一实现和同一组参数。
 
 ```bash
-autolink bridge --topic-whitelist 'channel/.*'
+autolink bridge --topic-whitelist '/channel/.*'
 autolink_bridge --call-service-whitelist 'example/.*' \
   --parameter-whitelist 'navigation/.*' --descriptor-set messages.pb
 ```
+
+话题使用带前导 `/` 的规范名。服务匹配原生服务名，参数匹配 `节点名/参数名`。
+
+### Autoviz
+
+目标话题须已有 Writer。下面只开放本机连接。
+
+```bash
+autolink_bridge --topic-whitelist '/(camera|lidar|navigation)/.*'
+autoviz --bridge-url ws://127.0.0.1:8765/ \
+  --bridge-latest-topic /camera/image \
+  --bridge-latest-topic /lidar/points
+```
+
+1. 地址取 `--bridge-url`。WSS 且要求认证时增加 `--bridge-token-file`。
+2. 在远程频道列表确认话题，再打开对应面板。频道缺失时检查 Writer 是否已被发现，以及话题白名单。
+3. 服务、参数和资源各自配置白名单，连通后用一项测试操作验证。
+
+### 构建
+
+CMake 启用 `AUTOLINK_BUILD_TOOLS` 并关闭 `AUTOLINK_BUILD_CLI` 时，只生成独立 Bridge，配置阶段不查找 Curses。Bazel 目标为 `//:autolink_bridge`。两个入口都用宿主机 `patch`，给固定版本的 CivetWeb 加上帧长度和读写期限补丁。
+
+### Foxglove
+
+`--protocol foxglove` 只协商 `foxglove.websocket.v1`。下表类型在公告和转发时转成仓库内的 Protobuf，且固定为 `protobuf`。其余话题保持原编码。下文按默认的 `autolink` 协议说明。
+
+| 源类型 | 公告 schema |
+|---|---|
+| `tf2_msgs/TFMessage` | `foxglove.FrameTransforms` |
+| `sensor_msgs/PointCloud2` | `foxglove.PointCloud` |
+| `sensor_msgs/LaserScan` | `foxglove.LaserScan` |
+| `sensor_msgs/Image`、`CompressedImage` | `foxglove.RawImage`、`foxglove.CompressedImage` |
+| `sensor_msgs/CameraInfo` | `foxglove.CameraCalibration` |
+| `sensor_msgs/NavSatFix` | `foxglove.LocationFix` |
+| `map_msgs/OccupancyGrid` | `foxglove.Grid` |
+| `nav_msgs/Path`、`geometry_msgs/PoseArray` | `foxglove.PosesInFrame` |
+| `geometry_msgs/PoseStamped` | `foxglove.PoseInFrame` |
+| `nav_msgs/Odometry` | `foxglove.Odometry` |
+| `sensor_msgs/JointState` | `foxglove.JointStates` |
+| `visualization_msgs/Marker`、`MarkerArray` | `foxglove.SceneUpdate` |
+| `autolink.proto.Log` | `foxglove.Log` |
+
+`foxglove.Odometry` 含位姿和机体速度。Foxglove 3D 面板不绘制该 schema；位姿使用同帧的 `PoseInFrame` 或 `SceneUpdate`。`/autolink/rosout` 在此协议下由 Log 面板读取。
+
+## 配置
 
 | 启动参数 | 默认 | 行为 |
 |---|---|---|
 | `--host` | `127.0.0.1` | 绑定地址 |
 | `-p, --port` | `8765` | WebSocket 端口 |
-| `--protocol` | `autolink` | 子协议二选一：`autolink` 或 `foxglove` |
-| `--encoding` | `protobuf` | 出站话题编码，可选 `json`。`foxglove` 协议下已转换的话题固定为 `protobuf` |
-| `--allow-raw-topics` | 关闭 | 公告并转发原生 `RawMessage` 话题，启用 `rawTopics` 能力 |
-| `--allow-raw-publish` | 关闭 | 允许客户端在发布白名单内发布原始字节，启用 `clientPublishRaw` 能力 |
+| `--protocol` | `autolink` | `autolink` 或 `foxglove`，二选一 |
+| `--encoding` | `protobuf` | 出站话题编码，可选 `json`。已转换的 Foxglove 话题固定为 `protobuf` |
+| `--allow-raw-topics` | 关闭 | 公告并转发原生 `RawMessage`，启用 `rawTopics` |
+| `--allow-raw-publish` | 关闭 | 允许在发布白名单内发布原始字节，启用 `clientPublishRaw` |
 | `--name` | `autolink_bridge` | 客户端看到的服务名称 |
-| `--topic-whitelist` | 全部业务话题 | 影响话题目录、订阅和图中的话题 |
-| `--service-whitelist` | 全部服务 | 影响连接图里的服务名称 |
+| `--topic-whitelist` | 全部业务话题 | 话题目录、订阅和连接图中的话题 |
+| `--service-whitelist` | 全部服务 | 连接图中的服务名 |
 | `--call-service-whitelist` | 关闭 | 允许远程调用的服务 |
-| `--client-topic-whitelist` | 关闭 | 允许远程客户端发布的业务话题 |
-| `--parameter-whitelist` | 关闭 | 允许查询、监听或修改的 `节点名/参数名` |
-| `--allow-parameter-write` | 关闭 | 启用白名单内的参数写入和删除 |
-| `--descriptor-set` | 无 | 加载包含 imports 的 Protobuf `FileDescriptorSet` |
-| `--asset-root` | 关闭 | 开放指定目录中的普通文件，支持 `asset://` 和 `package://`，每次读取最多 8 MiB |
-| `--asset-uri-allowlist` | 根目录内全部有效 URI | 可重复配置完整匹配规则，比如 `asset://models/.*[.]urdf` |
-| `--allowed-origin` | 拒绝带 Origin 的握手 | 可重复配置精确的浏览器来源，比如 `http://127.0.0.1:3000`，不含斜杠路径 |
-| `--tls-certificate` | 无 | 通过 WSS 提供服务，文件含 PEM 证书链和私钥 |
-| `--auth-token-file` | 无 | 文件首行存放至少 16 字符的令牌，用于握手认证 |
-| `--allow-browser-token` | 关闭 | 允许浏览器通过 WSS 子协议候选项提供令牌，须同时配置证书、令牌及 Origin 白名单 |
-| `--publish-time` | 关闭 | 发布 Autolink 时钟，出站话题帧采用相同时钟 |
-| `--send-buffer-limit` | `10000000` | 每连接排队和正在写出的数据帧字节预算，包含帧头和队列条目 |
-| `--send-timeout-ms` | `2000` | 单个出站帧的写入期限，范围 100–30000 毫秒 |
-| `--prioritize-control` | 关闭 | 两条队列都有积压时，通常每发送 8 个控制帧放行一个数据帧。新订阅的数据等到对应的确认发送后才可放行 |
-| `--num-threads` | `4` | CivetWeb 工作线程数，范围 1–64 |
-| `--max-clients` | `0` | WebSocket 客户端上限，`0` 沿用工作线程数限制。显式值不得超过 `--num-threads` |
-| `--no-connection-graph` | 未设置 | 设置后关闭连接图 |
-| `--capability` | 沿用各功能开关 | 可重复。填写时只保留选择的能力，原有开关、白名单及认证要求仍生效 |
+| `--client-topic-whitelist` | 关闭 | 允许客户端发布的业务话题 |
+| `--parameter-whitelist` | 关闭 | 允许访问的 `节点名/参数名` |
+| `--allow-parameter-write` | 关闭 | 允许白名单内的参数写入和删除 |
+| `--descriptor-set` | 无 | 含 imports 的 Protobuf `FileDescriptorSet` |
+| `--asset-root` | 关闭 | 开放目录中的普通文件，支持 `asset://` 与 `package://`，单次最多 8 MiB |
+| `--asset-uri-allowlist` | 根目录内全部有效 URI | 可重复。完整匹配，例如 `asset://models/.*[.]urdf` |
+| `--allowed-origin` | 空 | 可重复。精确的 HTTP(S) 来源，只含协议、主机和端口 |
+| `--tls-certificate` | 无 | PEM 证书链和私钥，启用 WSS |
+| `--auth-token-file` | 无 | 首行至少 16 字符的令牌 |
+| `--allow-browser-token` | 关闭 | 允许浏览器经 WSS 子协议提交令牌，须同时有证书、令牌和 Origin 白名单 |
+| `--publish-time` | 关闭 | 发布 Autolink 时钟，出站话题帧使用同一时钟 |
+| `--send-buffer-limit` | `10000000` | 每连接排队和在途数据帧的字节预算，含帧头 |
+| `--send-timeout-ms` | `2000` | 单个出站帧的写入期限，100–30000 毫秒 |
+| `--prioritize-control` | 关闭 | 两条队列都有积压时，约每 8 个控制帧放行 1 个数据帧。新订阅的数据须等对应确认发出 |
+| `--num-threads` | `4` | CivetWeb 工作线程，1–64 |
+| `--service-threads` | `2` | 服务调用线程上限，1–16，且受客户端上限约束 |
+| `--max-clients` | `0` | 客户端上限。`0` 沿用工作线程数；显式值不得超过 `--num-threads` |
+| `--no-connection-graph` | 未设置 | 关闭连接图 |
+| `--capability` | 沿用各功能开关 | 可重复。填写后只保留所列能力；开关、白名单和认证要求仍生效 |
 
-白名单可重复配置，完整名称匹配任一正则即可。非回环地址启用调用、参数、发布或资源能力时，启动要求同时配置 TLS 和令牌。限制网络可见范围可使用回环监听配合现有 SSH 隧道。允许浏览器访问时显式配置其页面来源。原生 WebSocket 客户端可以不带 `Origin`，配置令牌后仍需提供认证头。
+白名单可重复，完整名称匹配任一正则即可。`--service-whitelist` 管可见范围，`--call-service-whitelist` 管可调用范围。发布和订阅各用自己的话题白名单。
 
-TLS 需要目标工具链可用的 OpenSSL 开发头文件及库。CMake 使用 `-DAUTOLINK_BRIDGE_TLS=ON`，Bazel 使用 `--define=autolink_bridge_tls=true`。两个构建入口默认关闭 TLS。TLS 产物通过 `--tls-certificate` 选择 WSS 监听。使用安装在非标准目录的 OpenSSL 时，Bazel 可分别通过 `--copt=-I目录/include` 和 `--linkopt=-L目录/lib` 指定头文件及库目录。
+### TLS 与认证
 
-原生客户端使用 `Authorization: Bearer …`。开启 `--allow-browser-token` 后，浏览器可提供两个子协议候选项，分别为 `autolink.websocket.v1` 和 `autolink.auth.` 加上无填充的 Base64URL 令牌。服务端只返回 `autolink.websocket.v1` 作为协商结果。浏览器路径要求握手使用 TLS 且 Origin 在白名单中。请求包含 `Authorization` 时以该头的校验结果为准。
+非回环地址启用调用、参数、发布或资源时，必须同时配置 TLS 和令牌。非回环地址只开放话题和诊断时，一旦配置令牌也必须使用 TLS。回环地址可配合 SSH 隧道。
 
-可选能力名称为 `clientPublish`、`parameters`（读取）、`parametersSubscribe`、`parameterWrite`（写入和删除）、`services`、`connectionGraph`、`assets` 和 `time`。话题订阅和 `diagnostics` 始终开放。`--capability diagnostics` 只开放默认的数据订阅和诊断。启用显式能力列表时，原生参数 RPC 统一通过参数接口受控，通用服务目录不公告这些 RPC。
+未配置令牌时，无 Origin 或 `file://` 可以连接；其他 Origin 必须与 `--allowed-origin` 精确匹配。配置令牌后，客户端提交 `Authorization: Bearer …`，此时可以省略 Origin，`file://` 同样使用该头。
 
-## 数据和控制路径
+浏览器令牌需要 `--allow-browser-token`、TLS，以及已允许的 HTTP(S) Origin。握手同时提供 `autolink.websocket.v1` 和 `autolink.auth.` 加无填充 Base64URL 令牌。请求已带 `Authorization` 时以该头为准。服务端回业务子协议。
+
+TLS 需在编译时打开：CMake 使用 `-DAUTOLINK_BRIDGE_TLS=ON`，Bazel 使用 `--define=autolink_bridge_tls=true`，默认关闭。非标准 OpenSSL 目录通过 Bazel 的 `--copt=-I…` 和 `--linkopt=-L…` 指定。
+
+### 能力
+
+`--capability` 可选 `clientPublish`、`clientPublishRaw`、`rawTopics`、`services`、`parameters`、`parametersSubscribe`、`parameterWrite`、`connectionGraph`、`assets`、`time`、`systemInfo`、`clientCount`、`diagnostics`。话题订阅始终可用。只传 `diagnostics` 时，开放业务话题订阅和诊断。`serverInfo` 另声明细分能力，例如 `assetRanges`、`connectionGraphDelta`。
+
+参数的读、监听、写由三个能力分开控制，并共用参数白名单；写入另需 `--allow-parameter-write`。使用显式能力列表时，通用服务目录隐藏原生参数 RPC。`systemInfo` 与 `clientCount` 以 JSON 发到 `/autolink/bridge/sysinfo` 和 `/autolink/bridge/client_count`，并受话题白名单约束。
+
+## 数据路径
 
 ```mermaid
 flowchart LR
     T[Autolink 拓扑] --> A[Bridge 主线程]
-    A --> R[每个被订阅的话题共享一个 Reader]
-    R --> Q[独立的每连接发送队列]
+    A --> R[每个被订阅话题一个 Reader]
+    R --> Q[每连接发送队列]
     A --> Q
-    Q --> W[连接发送线程]
+    Q --> W[发送线程]
     W --> C[WebSocket 客户端]
-    C --> I[WebSocket 读线程]
-    I --> B[有界控制队列]
-    B --> X[Autolink 控制工作线程]
-    X --> N[Writer / Service / Parameter]
+    C --> I[读线程]
+    I --> B[控制队列]
+    B --> X[控制线程]
+    B --> S[服务调用线程池]
+    X --> N[Writer / Parameter]
+    S --> V[Autolink Service]
     X --> Q
-    I --> U[有界资源队列]
-    U --> Y[资源工作线程]
+    S --> Q
+    I --> U[资源队列]
+    U --> Y[资源线程]
     Y --> F[资源目录]
     Y --> Q
 ```
 
-- 主线程约每半秒对齐 Writer 快照。只有通过过滤且具备有效类型描述的业务话题才公告。同一轮发现的频道合并公告，目录未变化时新连接共享序列化后的快照。最后一个 Writer 离开后撤销公告。描述符或类型变化后重新分配频道 ID。Protobuf 模式公告按依赖排序的 `FileDescriptorSet`。JSON 模式公告由同一频道的 Protobuf 描述符生成的 JSON Schema 2020-12，描述出站 ProtoJSON 的字段名、嵌套和递归结构，以及 64 位整数和字节字段的字符串表示。
-- 发现层的频道 Writer 变化，以及连接图启用时的节点、可见 Reader 和服务端变化，会唤醒主线程提前读取拓扑快照。快照仍基于发现层的完整状态。同一次主线程唤醒前的通知合并处理，500 毫秒周期扫描继续校准状态。
-- 首个订阅到来时唤醒主线程创建 Reader。最后一个订阅取消或连接断开时同样唤醒主线程释放 Reader。服务端按频道索引活跃订阅，只向该频道的连接排队数据。订阅变化不会提高时钟广播频率。Protobuf 载荷在队列间共享，socket 写入在各自的发送线程中处理。JSON 模式按公告时解析的描述符转码，同名类型的不同版本可以同时出现在不同话题。客户端发布和 RPC 同样按各自公告的描述符校验载荷。
-- 每个连接分别维护数据队列和控制队列。正在写出的数据帧占用预算直至写入结束。若新话题帧与正在写出的数据帧合计已超过预算，直接丢弃新话题帧。其余情况下从队头淘汰最旧的排队帧直到有空间。控制帧有独立的 32 MiB 队列预算，溢出时结束该连接。默认按入队顺序合并两条队列。开启 `--prioritize-control` 后，控制帧可越过排队中的数据帧，各队列内部仍按入队顺序发送。发送线程写完当前帧后才选择下一帧。正在写出的控制帧和 socket 缓冲单独占用内存。
-- 时钟广播使用单调时钟以 200 毫秒间隔调度。开启 `--publish-time` 后，时钟帧和出站话题帧均读取 Autolink 运行时时钟。运行在 `MODE_MOCK` 时沿用运行时接收的 `/clock`，时间可保持不动或向前、向后跳转。每个连接只保留一条尚未发送的最新时钟帧，占用数据队列预算。空间不足时跳过本次时钟帧。诊断字段 `clockFramesCoalesced` 统计被较新时钟替换的帧。
-- 发送话题帧时，底层在同一次连接写锁内先发送 WebSocket 帧头与订阅帧头，再直接发送共享载荷。每个订阅者仍有自己的订阅 ID 和时间戳，发送线程无需拼接整条消息。
-- 发送线程写出一帧时，帧头与载荷共用从取得连接写锁起计的 `--send-timeout-ms` 期限。部分写入不会重置期限。超时或短写会中断连接并唤醒接收线程，防止后续帧接在写入不完整的帧之后。
-- JSON 模式在转码前确认至少一个订阅可接收当前样本，广播时再检查一次。取消最后一个订阅、撤销频道或所有订阅暂时限频时，Reader 回调可以跳过转码。
-- 新频道的 Schema 在发送队列锁外序列化。更新频道目录和向已连接客户端排入公告使用同一临界区，使同时连接的客户端能通过初始快照或后续公告发现该频道。
-- 每轮服务发现中，已知服务集合相同的连接共享序列化后的服务公告。若一轮同时移除并添加服务，先发送撤销公告。
-- 控制队列全局最多 64 个请求和 32 MiB，每连接最多排队 8 个请求。控制线程在有待处理请求的连接之间轮转，每次处理一个请求，同一连接内保持提交顺序。正在执行的请求会占用工作线程直至结束。等待超过 3 秒的请求在执行前返回超时。连接关闭时立即移除它排队中的请求并归还额度。每连接最多拥有 16 个发布端点。连接 ID 在同一服务器实例中不复用，旧响应无法发给新连接。
-- 配置资源根目录后，`fetchAsset` 使用独立工作线程和队列，全局最多排队 16 个请求，每个连接最多 4 个。资源队列也按连接轮转并检查 3 秒排队期限。资源与其他控制请求分别保持各自的提交顺序，响应可以交错，客户端通过请求 ID 匹配。诊断字段 `pendingAssetRequests` 和 `pendingAssetBytes` 单独报告等待中的资源请求。
-- 可调用服务被自动公告和撤销，服务名称及请求、响应描述符一致时沿用 ID。类型或描述符变化会分配新 ID，防止旧调用使用不匹配的类型。服务对象销毁时撤销它自己的登记，宿主继续运行时也会从服务目录与连接图移除。每代服务分别持有请求端和响应端的描述符，RPC 不会借用其他端点注册的同名类型。本机发现会随服务请求端和响应端分别发布不超过 64 KiB 的描述符，自定义服务可直接被桥接器发现。旧版节点、采用 RTPS 拓扑的节点及超过上限的描述符继续按类型名发现，需要桥接器已知该类型或通过 `--descriptor-set` 加载。每次原生调用就绪等待 100 ms，应答超时 1 s。参数批量读取允许部分结果，写入逐项返回状态，参数监听轮询现有参数服务。
-- 底层读取 WebSocket 帧头后，在分配载荷缓冲区前检查长度。单帧上限为文本起始帧 256 KiB、控制帧 125 字节，其余帧 16 MiB。帧头和载荷共用 30 秒接收期限，分片消息从首个分片开始共用同一期限。后续分片或穿插的控制帧不会延长期限。尚未开始读取时沿用空闲保活。完整消息的上限为文本 256 KiB、二进制 16 MiB。接收超时或消息超限时关闭连接。
-- 分片二进制请求复用组装缓冲区，在队列锁外移除协议头。入队后通过移动所有权把载荷交给控制后端，减少大消息的临时副本。
-- 服务端在读取载荷前校验客户端掩码、保留位、操作码、长度编码和控制帧头。检测到这类协议错误时发送 WebSocket 关闭码 `1002`。合法的 Ping 可以穿插在分片间，且不会中断消息组装。
-- 客户端发起关闭后，连接停止接收新的应用帧，发送线程回复 Close 帧。合法的关闭码和原因会原样返回，空 Close 会收到空回复。关闭码无效时回复 `1002`，原因包含无效 UTF-8 时回复 `1007`。
-- 服务端停机时拒绝新握手，并由现有连接的发送线程尝试发送关闭码 `1001`。停机流程最多额外等待 250 毫秒供关闭帧发送，无需等待客户端应答。随后回收控制线程、资源线程和底层连接。
-- 已完成升级的连接如果初始化失败，或在发送线程启动前遇到服务停机，由握手线程立即结束该连接并回收已分配的状态。
-- 显式配置客户端上限后，满额时拒绝新握手。并发握手若同时通过检查，服务端会在创建发送线程之前再次核验额度。连接关闭并移除后释放额度。
-- 消息分片顺序错误时关闭码为 `1002`，分片重组超限时为 `1009`，完整文本含无效 UTF-8 时为 `1007`。合法 UTF-8 文本中的 JSON 格式错误或 `op` 类型错误会返回 `status`，连接仍可继续处理请求。
-- `asset://相对路径` 从资源根目录读取。`package://包名/相对路径` 从根目录的对应包名子目录读取，可直接用于模型中的资源引用。包名只允许 ASCII 字母、数字、下划线和连字符。两种 URI 都按原始字符串匹配白名单，并拒绝父目录、符号链接和特殊文件。信号处理仅设置退出标志，主线程停止连接和控制线程后释放 Reader 与 runtime。
+### 发现与转发
+
+主线程约每 500 毫秒对齐一次 Writer 快照，拓扑变化也会提前唤醒，同一次唤醒内的通知合并处理。只公告通过过滤且类型描述有效的业务话题。同一轮频道合并公告；目录未变时，新连接复用已序列化的快照。最后一个 Writer 离开后撤销频道。描述符或类型变化后重新分配频道 ID。
+
+Protobuf 公告是按依赖排序的 `FileDescriptorSet`。JSON 公告是由同一描述符生成的 JSON Schema 2020-12，与出站 ProtoJSON 的字段名和嵌套一致；64 位整数和字节以字符串表示。首个订阅创建 Reader，最后一个订阅取消或连接断开后释放。数据只排给订阅了该频道的连接。JSON 按该频道公告时的描述符转码，因此同名类型的不同版本可以同时出现在不同话题。发布和 RPC 也按各自公告的描述符校验载荷。
+
+可调用服务在提供端、名称或 schema 变化时重新分配 ID。本机发现的单个描述符不超过 64 KiB；旧节点、RTPS 拓扑或超限描述符可按类型名发现，必要时用 `--descriptor-set` 补齐。同一轮里服务集合相同的连接共享序列化公告；同时增删时先发撤销。
+
+### 发送
+
+每个连接有数据队列和控制队列。默认按入队顺序发送。`--prioritize-control` 让控制帧越过排队中的数据帧，两条队列各自保持顺序。正在写出的帧结束后才选下一帧。写出时，帧头与载荷共用从取得写锁起计的 `--send-timeout-ms`；超时或短写关闭连接。
+
+`--publish-time` 打开后，时钟帧和话题帧都读 Autolink 时钟。`MODE_MOCK` 沿用 `/clock`，时间可以停止或跳变。时钟按 200 毫秒的单调间隔调度，每连接只保留一条尚未发送的最新时钟帧；空间不足则跳过，计入 `clockFramesCoalesced`。
+
+JSON 与 Foxglove 转码前先看有没有可接收的订阅，广播时再看发送预算。没有可接收订阅，或所有就绪连接都放不下最小帧时，跳过转码。后一种计入 `topicTranscodesSkippedByBackpressure`。新频道的 schema 在发送锁外序列化；更新目录和向已连接客户端入队公告使用同一临界区。
+
+### 请求
+
+服务调用与其他控制请求分线程。不同连接的服务调用可以并发，同一连接内的控制请求保持提交顺序。`fetchAsset` 使用独立工作线程，响应可以与其他控制响应交错，用请求 ID 匹配。连接关闭时丢弃尚未执行的请求；已开始的请求结束后归还输入额度。每连接最多 16 个发布端。连接 ID 在本进程内唯一，异步响应投回原连接。
+
+### 限额
+
+| 范围 | 上限 | 超出后 |
+|---|---|---|
+| 单连接出站数据 | `--send-buffer-limit`，默认 10,000,000 字节，含排队和在途帧 | 先淘汰已排队的旧数据。新帧加上在途帧仍超预算时丢弃新帧 |
+| 单连接出站控制 | 32 MiB 排队预算，在途控制帧另计 | 必须投递的帧放不下时关闭连接。连接图、参数通知和服务目录可以暂缓。过大的资源响应返回背压错误 |
+| 控制与服务请求 | 32 MiB，含排队和执行中的请求。全局最多 64 条，每连接最多 8 条 | 拒绝新请求，并带回原请求标识 |
+| 资源请求 | 独立的 32 MiB。全局最多 16 条，每连接最多 4 条 | 拒绝新请求，并带回原请求标识 |
+
+`pendingControlRequests`、`pendingAssetRequests` 及对应字节数统计排队请求。`activeControlRequests`、`activeAssetRequests` 及对应字节数统计执行中的请求。
+
+### 超时与帧校验
+
+| 阶段 | 期限 | 结果 |
+|---|---|---|
+| 接收 WebSocket 消息 | 30 秒。分片从首片起共用该期限 | 关闭连接 |
+| 请求进入工作线程 | 入队后最多 3 秒。发布可用 `maxQueueMs` 缩短 | 执行前返回失败 |
+| 原生服务调用 | 就绪最多 100 毫秒，应答最多 1 秒，且不超过请求剩余期限 | 返回失败。已经提交的调用须按业务状态判断能否重试 |
+| 写出单个 WebSocket 帧 | `--send-timeout-ms`，默认 2000 毫秒 | 超时或短写关闭连接 |
+
+| 检查 | 限制 | 关闭码 |
+|---|---|---|
+| 单个数据帧 | 文本起始帧 256 KiB；二进制起始帧和后续分片 16 MiB | `1009` |
+| 重组后的消息 | 文本 256 KiB，二进制 16 MiB | `1009` |
+| 帧头与分片 | 客户端帧必须带掩码。控制帧不得分片，载荷最多 125 字节 | `1002` |
+| 文本编码 | 完整文本必须是合法 UTF-8 | `1007` |
+
+服务端在读取载荷前校验帧头和单帧长度。合法 Ping 可以出现在分片之间，后续分片沿用首帧期限。JSON 的格式错误或 `op` 类型错误返回 `status`，连接继续可用。
+
+客户端发起关闭后，服务端不再接收新的应用帧，并由发送线程回复 Close。合法关闭码和原因原样返回；空 Close 得到空回复。关闭码无效时回复 `1002`，原因不是合法 UTF-8 时回复 `1007`。停机时拒绝新握手，已有连接尝试发送 `1001`，最多等待 250 毫秒，不等待客户端应答。已完成升级但初始化失败，或发送线程尚未启动就遇到停机时，由握手线程立即回收该连接。显式客户端上限已满时拒绝新握手；并发握手在创建发送线程前再次核验额度。
+
+信号处理只设置退出标志。主线程停掉连接和控制线程后，再释放 Reader 与 runtime。
 
 ## 客户端协议
 
-启用 `rawTopics` 后，原生 `RawMessage` 话题遵循相同的话题白名单，频道公告使用 `encoding: "raw"` 和空 `schema`。订阅帧在 13 字节帧头后携带原始字节，即使服务端的其他话题使用 JSON。已知类型的 Writer 与原生 Writer 共用频道时沿用已知类型公告。此能力用于出站订阅，客户端发布编码仍由 `supportedEncodings` 声明。
+启用 `rawTopics` 后，原生 `RawMessage` 仍受话题白名单约束，公告为 `encoding: "raw"` 且 `schema` 为空。订阅帧在 13 字节头之后是原始字节，与其他话题是否使用 JSON 无关。已知类型的 Writer 与原生 Writer 同频道时，沿用已知类型。该能力只覆盖出站订阅；客户端发布编码仍由 `supportedEncodings` 决定。
 
-初始频道目录可包含多条 `advertise`，客户端应逐条合并。公告以每条约 1 MiB 为目标，超过该目标的频道单独成帧。单个频道超出控制帧预算时记录日志并跳过。发送线程从共享快照依次读出 `serverInfo` 和初始目录，随后发送增量与响应。共享快照单独存储，增量公告与其他控制响应继续受每连接控制队列预算约束。
+### 连接与重连
 
-连接后收到 `serverInfo`，其中 `capabilities` 声明实际启用的能力，同一进程中的连接共享会话 ID。JSON 请求可以携带 `id`，响应回传它用于匹配请求。未授权、无效或过载请求返回 `status` 或操作专用失败帧。
+1. 首帧是 `serverInfo`。按 `capabilities` 选择操作。同一服务端实例的连接共享 `sessionId`。
+2. 初始目录可以有多条 `advertise`。看到目标话题即可用其 `id` 订阅，不必等后续目录。收到 `unadvertise` 后删除对应频道和订阅路由。
+3. 频道 ID 由服务端分配，订阅 ID 和客户端发布频道 ID 由客户端分配。重连后按话题名匹配新公告，并建立新订阅。
 
-| 请求 `op` | 主要字段 | 响应或效果 |
+公告按约 1 MiB 分帧，超过该大小的频道单独成帧。单个频道超出控制帧预算时记日志并跳过。JSON 请求可带 `id`，用于匹配正常响应和 `status`。
+
+### 操作
+
+| 请求 `op` | 主要字段 | 结果 |
 |---|---|---|
-| `getDiagnostics` | 无 | `diagnostics`，含连接总数、当前连接的队列、发送和丢弃计数，以及控制请求的排队与错误计数 |
-| `subscribe` | `subscriptions: [{id, channelId, minIntervalMs?}]` | 开始接收该频道的数据。带请求 `id` 时返回 `subscribeResult` |
-| `unsubscribe` | `subscriptionIds: [id]` | 停止接收这些订阅的数据。带请求 `id` 时返回 `unsubscribeResult` |
-| `subscribeConnectionGraph` / `unsubscribeConnectionGraph` | 订阅时可选 `delta: true` 和 `resync: true` | 开启或关闭 `connectionGraphUpdate`，可重新请求快照。带请求 `id` 时返回 `connectionGraphSubscription` |
-| `advertise` | `channelId, topic, schemaName, encoding`，或 `channels: [{id, topic, schemaName, encoding}]` | 在当前连接创建发布端，返回 `clientAdvertiseResult` |
-| `unadvertise` | `channelId` 或 `channelIds: [id]` | 释放当前连接的发布端，返回 `clientUnadvertiseResult` |
-| `publish` | `channelId`，JSON 用 `value`，Protobuf 与 Raw 用 Base64 `data` | 按连接所声明的编码发布 |
-| `listServices` | 可选正整数 `afterServiceId` 和 `limit` | `serviceCatalog` 按服务 ID 升序返回一页，含请求、响应描述符，有下一页时附带 `nextAfterServiceId` |
-| `callService` | `service, encoding`，JSON 用 `value`，Protobuf 用 Base64 `data` | `serviceCallResponse` 或 `serviceCallFailure` |
-| `getParameters` | 可选 `parameterNames: ["节点名/参数名"]` | `parameterValues`，缺省返回可访问参数，`partial` 标识部分结果 |
-| `setParameters` | `parameters: [{name, value}]`，省略 `value` 或传 `null` 表示删除 | `setParametersResult`，逐项返回 `ok` |
-| `subscribeParameterUpdates` / `unsubscribeParameterUpdates` | `parameterNames: ["节点名/参数名"]` | `parameterSubscriptions` 确认。订阅后接收 `parameterValues` |
-| `fetchAsset` | `uri` 支持 `asset://目录/文件` 和 `package://包名/文件`，可选 `offset`、`length`、`encoding: "binary"` 和整数 `requestId` | 默认返回带 Base64 `data` 的 JSON，二进制模式返回资源帧 |
+| `getDiagnostics` | 无 | `diagnostics`：连接数、当前连接的队列与丢弃计数、控制请求的排队和错误计数 |
+| `getChannelDiagnostics` | `channelId` | `channelDiagnostics`：订阅数、Reader 状态和 QoS |
+| `subscribe` | `subscriptions: [{id, channelId}]`，可加 `minIntervalMs`、`latestOnly`、`maxPayloadBytes`、`encoding` | 开始接收。带请求 `id` 时返回 `subscribeResult` |
+| `unsubscribe` | `subscriptionIds` | 停止接收。带请求 `id` 时返回 `unsubscribeResult` |
+| `subscribeConnectionGraph` / `unsubscribeConnectionGraph` | 订阅时可加 `delta`、`resync`、`paged` | 推送或分页。带请求 `id` 时返回 `connectionGraphSubscription` |
+| `advertise` | `channelId, topic, schemaName, encoding`，或 `channels` 数组 | `clientAdvertiseResult` |
+| `unadvertise` | `channelId` 或 `channelIds` | `clientUnadvertiseResult` |
+| `publish` | `channelId`。JSON 用 `value`，Protobuf 与 Raw 用 Base64 `data` | 按该连接声明的编码发布 |
+| `listServices` | 可选 `afterServiceId`、`limit` | `serviceCatalog`，按服务 ID 升序。有下一页时带 `nextAfterServiceId` |
+| `callService` | `service`，`encoding` 默认 `json`。JSON 用 `value`，Protobuf 用 Base64 `data` | `serviceCallResponse` 或 `serviceCallFailure` |
+| `subscribeServiceCallEvents` / `unsubscribeServiceCallEvents` | 无 | `serviceCallEventsSubscription`，之后附带本连接的 `serviceCallEvent` |
+| `getParameters` | 可选 `parameterNames` | `parameterValues`。缺省返回可访问参数，`partial` 表示不完整 |
+| `setParameters` | `parameters: [{name, value}]`。省略 `value` 或传 `null` 表示删除 | `setParametersResult`，逐项 `ok` |
+| `subscribeParameterUpdates` / `unsubscribeParameterUpdates` | `parameterNames` | `parameterSubscriptions`。之后接收 `parameterValues` |
+| `getConnectionGraph` | `section`，可选 `limit`。续页同时传 `revision` 和 `after` | `connectionGraphPage` |
+| `fetchAsset` | `uri`，可选 `offset`、`length`、`encoding: "binary"`、`requestId`、`metadataOnly` | 默认 JSON，`data` 为 Base64。二进制模式返回资源帧 |
 
-二进制资源请求使用无符号 32 位 `requestId`，允许 `0`。可识别的二进制请求即使因 URI 无效、资源不可用、功能禁用、队列满或等待超时而失败，也返回相同 ID 的资源失败帧。无法识别请求 ID 时返回 JSON `status`。
+### 订阅
 
-声明 `assetRanges` 时，可同时提供零基字节偏移 `offset` 和 1 到 8 MiB 的请求字节数 `length`。读取到文件末尾时返回实际可读的字节，偏移恰好在末尾时返回空数据。范围请求的 JSON 响应附带 `offset` 和 `totalSize`，二进制响应继续携带原请求 ID 和数据。
+频道公告里的 `channelId` 用来订阅。下例频道 ID 为 12，客户端订阅 ID 为 3。
 
-声明 `assetVersions` 时，成功的 JSON 资源响应还会返回 `version`。客户端分段读取时可将它作为后续 JSON 或二进制请求的 `ifVersion`。版本依据文件身份、大小和高精度时间戳计算。版本不匹配或读取时检测到修改，会返回资源失败，客户端可重新读取首段获取新版本。
+```json
+{"op":"subscribe","id":"camera-1","subscriptions":[{"id":3,"channelId":12,"latestOnly":true}]}
+```
 
-诊断中的 `topicFramesSent` 和 `topicBytesSent` 是当前连接成功写出的累计话题帧数和负载字节数，字节数包含 13 字节订阅头。`dataDropped` 和 `dataDroppedBytes` 统计因背压丢弃的帧和相应的计费字节。`queuedDataFrames`、`queuedControlFrames` 及对应字节数统计仍在队列中的帧，`inFlightDataBytes` 表示发送线程持有的数据帧的计费字节数。
+带请求 `id` 时返回 `subscribeResult`。此后二进制话题帧用订阅 ID 路由，载荷按频道公告的编码解析。一个连接对每个频道最多一个订阅，订阅 ID 在该连接内唯一。用相同的订阅 ID 和频道 ID 重发，可以更新 `minIntervalMs`；省略则沿用原设置，新订阅默认不限频。`results` 按请求顺序给出 `ok`、有效 `subscriptionId` 和失败原因。无请求 `id` 时只在出错时发 `status`。退订或频道撤销会清掉尚未交给发送线程的数据帧。
 
-`failedFrameWrites` 是服务端所有连接的累计发送失败次数，涵盖帧写入超时、短写和其他传输错误。连接关闭后仍可从其他客户端查询这个计数。
+| 能力 | 订阅项 | 行为 |
+|---|---|---|
+| `subscriptionRateLimit` | `minIntervalMs`，0–60000 | `0` 取消限频。按服务端单调时钟在入队前判断，跳过的样本计入 `topicFramesRateLimited`。只有入队的样本才开启下一窗口 |
+| `subscriptionLatestOnly` | `latestOnly: true` | 该订阅最多保留一个未发送样本。新样本替换旧样本，计入 `topicFramesCoalesced`。省略则保持当前模式 |
+| `subscriptionProtobuf` | `encoding: "protobuf"` | 仅 JSON 模式、且频道带 `protobufSchema` 时可用。缺省仍是 JSON。编码在订阅建立时确定 |
+| `subscriptionMaxPayload` | `maxPayloadBytes` | 正整数，最大 4294967295，只计算话题载荷，不含 13 字节头。超限样本在发送前跳过 |
+| `subscriptionUpdateLimits` | 同上，重发相同 ID | 下调上限会清掉尚未发送的超限帧，计入 `topicFramesOversized`。`null` 清除上限，省略则保留 |
 
-一个连接对每个频道最多建立一个订阅，活跃订阅 ID 在该连接内唯一。重发相同的订阅 ID 和频道 ID 时，可用 `minIntervalMs` 更新该订阅的最小入队间隔。省略该字段沿用已有设置，新订阅默认不限频。批量响应的 `results` 按请求顺序逐项报告 `ok`、有效的 `subscriptionId` 和失败原因。无请求 `id` 时，仅在出错时发送 `status`。取消订阅或撤销频道时会清理尚未交给发送线程的数据帧。
+`jsonEncodesSkippedByRateLimit` 统计该连接因全部订阅者都处于限频窗口、因而在转码前跳过的样本。Autoviz 对 JSON 公告走原生 Protobuf 订阅；联调时优先使用服务端默认的 Protobuf 模式。
 
-具备 `subscriptionRateLimit` 能力的服务端接受 0 至 60000 毫秒的整数间隔。`0` 恢复不限频。限频按服务端单调时钟在入队前判断，间隔内的样本直接跳过，计入 `topicFramesRateLimited`。`jsonEncodesSkippedByRateLimit` 统计该连接因所有订阅者均暂时限频而在转码前跳过的样本，是前一个计数的子集。限频与队列背压独立，其他客户端及同一连接的其他订阅各自计时。
+### 发布
 
-具备 `subscriptionLatestOnly` 能力时，可在订阅项中设置 `latestOnly: true`。该订阅最多保留一个尚未发送的样本。能够入队的新样本会替换该订阅的旧样本，计入 `topicFramesCoalesced`，并按新样本的入队顺序发送。发送中的样本正常完成。省略该字段时保留当前模式，新订阅默认按顺序排队。切换到最新样本模式时，会清理该订阅已有的待发送样本。
+批量创建和释放按输入顺序处理，每批最多 16 项，单项失败不影响其余有效项。`results` 给出每项的 `ok`、`channelId` 和错误原因。发布频道 ID 只在创建它的连接内有效，释放成功后可以复用。连接关闭会唤醒工作线程回收该连接剩余的发布端和参数监听；进行中的操作先结束。
 
-JSON 模式声明 `subscriptionProtobuf` 时，带 `protobufSchema` 的频道可在订阅项中指定 `encoding: "protobuf"`，直接接收原生字节。`protobufSchema` 是同一频道的 Base64 `FileDescriptorSet`，原有 JSON Schema 和缺省订阅保持 JSON。编码在订阅建立时确定，切换编码需先退订。只有存在可接收当前样本的 JSON 订阅时，服务端才执行 JSON 转码。
+`clientPublishRaw` 允许 `encoding: "raw"` 且 `schemaName: "autolink.message.RawMessage"`。载荷走二进制发布帧，或 JSON `publish` 的 Base64 `data`。已有类型化端点时拒绝创建和写入。能力列表筛选时须同时选择 `clientPublish` 与 `clientPublishRaw`。
 
-具备 `subscriptionMaxPayload` 能力时，可在订阅项中设置正整数 `maxPayloadBytes`，上限为 4294967295。该值只计算话题载荷，WebSocket 消息还包含 13 字节订阅头。服务端在发送队列前跳过超限样本，并在当前连接的 `topicFramesOversized` 中计数。省略时由发送队列预算限制，修改已建立订阅的上限需先退订。
+`clientPublishSchema` 允许公告附带 `schema` 和可选的 `schemaEncoding: "protobuf"`。`schema` 是包含 `schemaName` 及其全部依赖的 Base64 `FileDescriptorSet`，输入和转换后的拓扑描述各不超过 64 KiB，最多 64 个文件。白名单内尚无类型定义的话题可以用这份描述符进入拓扑；已有定义时，提交的文件必须一致。`encoding` 仍决定消息是 JSON 还是 Protobuf。
 
-批量创建和释放发布端按输入顺序逐项处理，每批最多 16 项，单项失败时其他有效项继续执行。`results` 列出每项的 `ok`、有效的 `channelId` 及错误原因。发布频道 ID 在创建它的连接内有效，成功释放后可复用。关闭连接会唤醒后台工作线程回收该连接的剩余发布端和参数监听。工作线程会先结束当前进行中的操作。
+`clientPublishAck` 使用二进制 `0x03`，每次发布带无符号 32 位请求 ID。成功返回 `publishResult`，失败返回 `status`，二者都带回 `channelId` 和原 `id`。确认表示原生 Writer 已接受写入。帧头与载荷合计最多 16 MiB。拓扑变化后会重新校验已有发布端；发现冲突时拒绝写入，冲突消失后该发布端可以继续使用。
 
-声明 `clientPublishRaw` 时，允许用 `encoding: "raw"` 和 `schemaName: "autolink.message.RawMessage"` 创建发布端。使用现有二进制发布帧或 JSON `publish` 的 Base64 `data` 传入字节。创建和写入前均检查已发现的读写端点，存在类型化端点时拒绝操作。启用能力列表筛选时，同时选择 `clientPublish` 和 `clientPublishRaw`。
+`clientPublishDeadline` 允许 JSON `maxQueueMs` 或二进制 `0x04` 指定 1–3000 毫秒排队期限，从入队时的单调时钟起算。过期请求在调用 Writer 前返回带原请求 ID 的 `status`。该期限只约束队列等待。
 
-声明 `clientPublishSchema` 能力时，发布端公告可附带 `schema` 和可选的 `schemaEncoding: "protobuf"`。`schema` 是 Base64 编码的 `FileDescriptorSet`，包含 `schemaName` 所在文件及其全部传递依赖。输入和转换后的拓扑描述各受 64 KiB 上限约束，描述符集最多 64 个文件。服务端按依赖加载描述符。对白名单内尚无已知类型定义的话题，描述符可随该发布端进入拓扑。已有原生或服务端已加载的定义时，提交的文件定义必须一致。`encoding` 仍决定发布消息使用 JSON 或 Protobuf。
+### 服务
 
-参数类型支持布尔、有符号 64 位整数、双精度和字符串。超出 JavaScript 安全整数范围的值以 `type: "int64"` 和十进制字符串返回。写入 `int64` 时可使用整数或十进制字符串。双精度值返回 `type: "float64"`，负零、NaN 和无穷大使用字符串 `"-0"`、`"NaN"`、`"Infinity"`、`"-Infinity"` 表示，写入时也接受这些表示。Protobuf 参数使用 `type: "protobuf"`、`schemaName` 和 Base64 `value`。监听中收到 `value: null` 表示参数不可见或已删除。
+`advertiseServices` 与 `unadvertiseServices` 增量维护可调用服务。新增服务按批公告，单批描述符约 1 MiB；超过 16 MiB 的单个服务不进目录。`listServices` 使用同样的分页，把 `nextAfterServiceId` 作为下一页的 `afterServiceId`，直到响应该字段消失。翻页期间的变化仍走增量公告。
 
-`parameterUnset` 表示 Bridge 提供参数删除接口。删除沿用写入开关及参数白名单，通过目标节点的 `unset_parameter` 服务执行。删除已不存在的参数也视为成功。旧节点未提供该服务时，该项返回 `ok: false`，其他参数读写继续使用原有服务。
+提供端变化时撤销旧 ID 并分配新 ID，即使服务名和 schema 相同。二进制调用应使用最新 ID。能解析出两个调用标识时，`serviceCallFailure` 带回原 `serviceId` 和 `callId`。提交前若发现提供端或 schema 已变，`reason` 为 `serviceChanged`；已经提交的调用仍等待应答。
 
-服务调用和参数操作中的原生 RPC 等待共用入队时确定的 3 秒截止时间。参数批量读取、写入或空列表订阅还受执行开始后的 2 秒上限约束。每次原生 RPC 的就绪等待和应答等待都按剩余时间缩短。读取和发现超时返回已取得的部分结果。写入逐项报告结果，等待应答超时的写入仍可能已被目标节点执行。此期限约束原生调用等待，响应序列化和网络发送另行耗时。
+`serviceCallEvents` 订阅本连接的调用事件，含 `outcome`、`queueMs`，以及已开始执行时的 `executionMs`，单位为会话单调时钟的毫秒。慢连接可能丢弃事件，次数见 `serviceCallEventsDropped`；调用结果仍由响应或失败帧报告。应答的原生载荷和转码后的 JSON 各自不超过 16 MiB。JSON 转码超限时返回 `serviceCallFailure`，连接保持可用。
 
-按名称只读取一个参数时，Bridge 优先调用目标节点的 `get_parameter`。仅提供列表服务的节点，以及单项接口未完成且仍有时间的情况，可通过 `list_parameters` 读取。批量读取只访问命中的节点，空列表查询仍枚举已发现的参数节点。
+### 参数
 
-用 `parameterNames: []` 订阅时，服务端将请求执行时发现的白名单内参数加入现有监听。之后新增的参数可通过再次订阅发现。每个连接最多同时监听 64 项。订阅确认列出接受的参数，`partial: true` 表示白名单、容量或发现超时等条件阻止了完整订阅。用 `parameterNames: []` 退订时，服务端清空当前连接的所有参数监听并返回移除的名称。
+类型为布尔、有符号 64 位整数、双精度和字符串。超出 JavaScript 安全整数范围的值用 `type: "int64"` 和十进制字符串。双精度用 `type: "float64"`；负零、NaN 和无穷大写作 `"-0"`、`"NaN"`、`"Infinity"`、`"-Infinity"`。Protobuf 参数用 `type: "protobuf"`、`schemaName` 和 Base64 `value`。监听中 `value: null` 表示不可见或已删除。
 
-参数轮询按节点轮转。某个节点只有一个被监听的参数时，优先调用单参数读取接口，并在同一轮的等待预算内回退到列表接口。多个连接监听同一参数时共享读取和 JSON 转换结果，并各自接收首次快照和后续变更。原生 RPC 暂时失败时保留上一次值。节点已离线，或接口确认参数不存在时，才发送不可见或删除的通知。
+`parameterUnset` 表示支持删除。删除沿用写入开关和参数白名单，调用目标节点的 `unset_parameter`。删除不存在的参数也算成功。旧节点没有该服务时，该项 `ok: false`，其他参数操作继续。
 
-参数读取和监听接受最长 32 KiB 的 UTF-8 全名。单个参数条目最多 256 KiB，按序列化后的 JSON 大小计算，包括字段名、转义和 Base64 编码。超限条目保留 `name`，以 `value: null` 和 `error` 报告。批量读取遇到超限条目或名称时返回 `partial: true`，并继续处理其他参数，直到达到 8 MiB 的条目预算或读取时限。监听在条目状态变化时发送通知，包括值从超限恢复后。
+服务调用和参数操作共用入队时确定的 3 秒截止时间。批量读取、写入或空列表订阅另有执行开始后 2 秒的上限。单次原生 RPC 的就绪等待和应答等待都按剩余时间缩短。读取超时返回已取得的部分结果。写入逐项报告；等待应答超时的写入仍可能已被目标节点执行。
 
-服务端通过 `advertise`、`unadvertise` 增量维护话题目录，通过 `advertiseServices`、`unadvertiseServices` 增量维护可调用服务。新增服务每轮公告一批，单批描述符以约 1 MiB 为目标，较大的服务描述单独成批。超过 16 MiB 的单个服务描述不进入目录。`listServices` 使用同样的批大小目标，客户端将返回的 `nextAfterServiceId` 作为下一页的 `afterServiceId`，直到响应不再包含该字段。每页读取当前目录，翻页期间的变化继续通过增量公告反映。
+按名称读取单个参数时优先调用 `get_parameter`，必要时回退到 `list_parameters`。批量读取只访问命中的节点。多个节点都能解释同一个全名时，归属取最长的节点名。
 
-二进制调用失败时，只要能解析两个调用标识，`serviceCallFailure` 就会携带原 `serviceId` 和 `callId`。发布失败的 `status` 会携带能解析出的 `channelId`。请求头错误、编码不支持或能力未启用均可在原连接上收到反馈。
+`parameterNames: []` 把当时已发现的白名单参数加入监听；之后新增的参数需要再次订阅。每连接最多 64 项。`partial: true` 表示白名单、容量或发现超时使订阅不完整。用空列表退订会清空该连接的全部参数监听。
 
-声明 `clientPublishAck` 时，客户端可用 `0x03` 二进制发布帧，并为每次发布提供无符号 32 位请求 ID。成功返回 `publishResult` 和 `ok: true`，失败返回 `status`，两者都携带可解析的 `channelId` 和原请求 `id`。确认表示原生 Writer 已接受写入。帧头与载荷合计最多 16 MiB。
+支持原生参数事件的节点在本地修改、RPC 写入或删除时发事件。Bridge 按需订阅，并用发布端标识和写入版本丢掉迟到的旧值。参数事件主题只在 Bridge 内部使用。同时保留按节点轮转的状态读取，供初始快照、旧节点和漏事件后的同步。待处理事件最多 128 条或 4 MiB，超出时丢掉最早的记录。多个连接监听同一参数时共享读取和 JSON 转换。节点离线、确认不存在或收到删除事件时，发送不可见或删除通知。
 
-声明 `clientPublishDeadline` 时，发布请求可以通过 JSON 的 `maxQueueMs` 或 `0x04` 二进制发布帧指定 1–3000 毫秒排队期限。期限按服务端入队时的单调时钟计算，过期请求在调用 Writer 前返回带原请求 ID 的 `status`。该期限只约束服务端队列等待时间。
+轮询在后台执行，每轮最多四个节点，总等待预算 1.1 秒，不堵住服务、发布和参数事件。只有已有客户端监听的参数事件才入队。通知按约 1 MiB 分帧，并在 32 MiB 控制预算内给大资源响应预留 8 MiB。`parameterEventsDropped` 是全局丢弃数，`parameterUpdatesDeferred` 是当前连接因发送预算未入队的通知数。
 
-服务应答的原生载荷和转码后的 JSON 分别受 16 MiB 上限约束。JSON 转码使应答超过上限时，服务端返回 `serviceCallFailure`，客户端仍可继续使用同一连接。
+参数全名最长 1024 字节。单个条目的序列化 JSON 最多 256 KiB。超限时保留 `name`，以 `value: null` 和 `error` 报告。批量读取可能因超限、RPC 失败、8 MiB 响应预算或期限返回 `partial: true`。
 
-连接图包含节点、话题发布者、订阅者和服务提供者。启用话题或服务图白名单时，节点列表只包含可见边上的节点。具备 `connectionGraphDelta` 能力时，客户端可用 `delta: true` 订阅。首帧或切换模式后的首帧带 `snapshot: true`，客户端用该帧替换本地图。增量帧带 `snapshot: false`，`nodes` 只列出新节点，关系行替换对应名称的 ID 集合。话题仍存在但一侧关系清空时，该侧会发送空 ID 列表。客户端应用 `removedNodes`、`removedTopics` 和 `removedServices` 删除已消失的项。默认订阅使用全量更新。
+### 连接图
 
-连接图订阅和模式切换会唤醒主线程。已有活跃图订阅时，新订阅者复用最近一次拓扑快照；从无人订阅切换为有订阅时，主线程先读取当前拓扑。周期性刷新继续发送后续变更。
+连接图含节点、发布者、订阅者、服务提供者和调用端。启用话题或服务白名单时，节点列表只保留可见边上的节点。
 
-声明 `connectionGraphResync` 能力时，更新包含会话内的 `revision`，增量还包含 `baseRevision`。客户端只在本地版本与基准版本一致时应用增量。需要重新同步时，可重发 `subscribeConnectionGraph`，保留所需的 `delta` 模式并设置 `resync: true`。服务端清理该连接排队中的旧图更新，确认请求后发送完整快照。
+`connectionGraphDelta` 允许 `delta: true`。首帧或切换模式后的首帧带 `snapshot: true`，客户端用它替换本地图。增量帧带 `snapshot: false`：`nodes` 只列新节点，关系行替换对应名称的 ID 集合；一侧清空时发送空列表。`removedNodes`、`removedTopics`、`removedServices` 删除已消失的项。默认订阅是全量更新。
 
-每个连接最多排队一条尚未开始发送的图更新。若此时拓扑再次变化，服务端以最新完整快照替换排队中的更新。收到 `snapshot: true` 时，客户端直接替换本地图，即使该连接已启用增量模式。已开始发送的帧正常完成，其他控制帧保留原顺序。`getDiagnostics` 的 `graphFramesCoalesced` 记录该连接合并旧图更新的次数。
+`connectionGraphResync` 使更新带 `revision`，增量还带 `baseRevision`。只在本地版本与基准一致时应用增量。重发订阅并设 `resync: true` 可丢掉该连接排队中的旧图，再收一份完整快照。每个连接最多排队一条尚未发送的图更新；再次变化时用最新快照替换。`snapshot: true` 一律整图替换。`graphFramesCoalesced` 统计合并次数。控制队列暂时放不下快照时记 `graphFramesDeferred`，`graphRetryBytes` 是等待的发送空间。
 
-声明 `connectionGraphServiceCallers` 时，快照和增量中的 `calledServices` 列出服务名和登记的调用节点 `callerIds`。提供者与调用方独立更新。增量中的空 `callerIds` 表示最后一个调用端已注销。调用关系依据拓扑登记，未发出调用的客户端也可以出现在图中。
+`connectionGraphPages` 允许 `paged: true`，之后用 `getConnectionGraph` 主动读取，适合超过单帧的图。`section` 取 `nodes`、`publishedTopics`、`subscribedTopics`、`advertisedServices` 或 `calledServices`。节点行是 `[节点名]`，关系行是 `[话题或服务名, 节点名]`。每页最多 512 行、约 1 MiB。把 `nextAfter` 原样作为下一页的 `after`。跨页沿用首次的 `revision`；中途拓扑变化时返回错误，客户端重新读各分区。从没有订阅者恢复采集时，首个请求可能还没有快照，可重试。
 
-二进制帧按小端编码。
+`connectionGraphServiceCallers` 使 `calledServices` 带调用节点 `callerIds`。提供端和调用端独立更新。空 `callerIds` 表示最后一个调用端已注销。登记关系不要求已经发出过调用。
+
+### 资源
+
+| URI | 位置 |
+|---|---|
+| `asset://相对路径` | 资源根目录下的相对路径 |
+| `package://包名/相对路径` | 资源根目录下该包名的子目录 |
+
+包名只允许 ASCII 字母、数字、下划线和连字符。两种 URI 都按原始字符串匹配白名单，并拒绝父目录、符号链接和特殊文件。
+
+二进制请求使用无符号 32 位 `requestId`，可以为 `0`。能识别的失败也返回同一 ID 的失败帧；识别不出 ID 时返回 JSON `status`。
+
+`assetRanges` 允许同时给出零基 `offset` 和 1 至 8 MiB 的 `length`。读到文件尾时返回实际字节，偏移恰在末尾时返回空数据。JSON 响应附带 `offset` 和 `totalSize`。`assetVersions` 在成功的 JSON 响应中给出 `version`，后续分段可把它作为 `ifVersion`。版本依据文件身份、大小和时间戳；不匹配或读取中发现修改则失败，客户端重新读首段。`assetMetadata` 的 `metadataOnly: true` 只返回 `totalSize` 和 `version`。`assetResponseBackpressure` 在读取和入队前检查发送预算，不足时带回原请求标识；次数见 `assetResponsesBackpressured`。
+
+### 二进制帧
+
+多字节整数按小端。不同方向的帧可以复用操作码。
 
 | 方向 | 格式 |
 |---|---|
 | 服务端 → 客户端 | `0x01` + 4 字节订阅 ID + 8 字节时间戳（纳秒）+ 话题载荷 |
-| 服务端 → 客户端 | `0x02` + 8 字节当前时钟（纳秒），仅在启用时间发布时发送 |
-| 客户端 → 服务端 | `0x01` + 4 字节发布频道 ID + 话题载荷，编码由该客户端公告决定 |
-| 客户端 → 服务端 | `0x02` + 4 字节服务 ID + 4 字节调用 ID + 4 字节编码名长度 + 编码名 + 请求载荷，编码为 `protobuf` 或 `json` |
-| 客户端 → 服务端 | `0x03` + 4 字节发布频道 ID + 4 字节请求 ID + 话题载荷，返回带请求 ID 的发布结果 |
-| 客户端 → 服务端 | `0x04` + 4 字节发布频道 ID + 4 字节请求 ID + 4 字节 `maxQueueMs` + 话题载荷，返回带请求 ID 的发布结果 |
+| 服务端 → 客户端 | `0x02` + 8 字节时钟（纳秒），仅启用时间发布时发送 |
+| 客户端 → 服务端 | `0x01` + 4 字节发布频道 ID + 载荷，编码由该客户端公告决定 |
+| 客户端 → 服务端 | `0x02` + 4 字节服务 ID + 4 字节调用 ID + 4 字节编码名长度 + 编码名 + 请求载荷 |
+| 客户端 → 服务端 | `0x03` + 4 字节发布频道 ID + 4 字节请求 ID + 载荷 |
+| 客户端 → 服务端 | `0x04` + 4 字节发布频道 ID + 4 字节请求 ID + 4 字节 `maxQueueMs` + 载荷 |
 | 服务端 → 客户端 | `0x03` + 4 字节服务 ID + 4 字节调用 ID + 4 字节编码名长度 + 编码名 + 响应载荷 |
-| 服务端 → 客户端 | `0x04` + 4 字节资源请求 ID + 1 字节结果（0 成功，1 失败）+ 4 字节错误长度 + 错误文字或原始文件字节 |
+| 服务端 → 客户端 | `0x04` + 4 字节资源请求 ID + 1 字节结果（0 成功，1 失败）+ 4 字节错误长度 + 错误文字或文件字节 |
 
-当前服务范围是 Autolink 的独立实时调试入口。云端网关和 WebRTC 转码不在本服务范围。日志录制沿用 Autolink 自带的录制工具。
+## 诊断
 
-实时日志可订阅 `/autolink/rosout`。内置日志使用 `autolink.proto.Log`，包含 `timestamp`、`level`、`message` 和 `name`，可通过 Bridge 的 Protobuf 或 JSON 模式读取。迁移旧版 `/rosout` 订阅时，需要同时更新话题名和类型描述。新旧节点在滚动升级期间各自发布到对应话题。启用话题白名单时须纳入 `/autolink/rosout`。
+| 现象 | 检查 |
+|---|---|
+| 握手失败 | 路径、子协议、证书、令牌、Origin |
+| 已公告但无数据 | `getChannelDiagnostics` 中 Reader 是否为 `active`，再看订阅结果和 QoS |
+| 重连后频道 ID 变化 | 以新的 `advertise` 为准，按话题名重新订阅 |
+| 高频丢帧 | `topicFramesRateLimited` 限频，`topicFramesOversized` 超限，`topicFramesCoalesced` 合并，`dataDropped` 背压 |
+| 控制响应慢 | `pendingControlRequests`、`activeControlRequests`、`queuedControlBytes`。服务调用可看 `serviceCallEvent` |
+| 连接断开 | 从其他连接看 `failedFrameWrites` 是否增加，并核对发送队列和写入期限 |
+| 连接图或参数滞后 | `graphFramesDeferred`、`graphRetryBytes`、`parameterUpdatesDeferred`、`parameterEventsDropped` |
 
-## 协议冒烟
+`topicFramesSent` 与 `topicBytesSent` 是当前连接成功写出的话题帧和字节，字节含 13 字节订阅头。`dataDropped` 与 `dataDroppedBytes` 是背压丢弃。`queuedDataFrames`、`queuedControlFrames` 及对应字节是仍在队列中的帧。`inFlightDataBytes` 与 `inFlightControlBytes` 是正在写出的帧。`failedFrameWrites` 是全部连接的累计发送失败，含超时、短写和其他传输错误，连接关闭后仍可从其他客户端查询。
 
-启动一个 Protobuf Writer 和 Bridge 后，用 Python 的 `websockets` 和 `protobuf` 运行：
+## 范围与日志
+
+本工具是 Autolink 的 WebSocket 调试入口。云端网关和 WebRTC 转码不属于这里。录制使用 Autolink 自带的录制工具。
+
+实时日志订阅 `/autolink/rosout`，类型为 `autolink.proto.Log`，字段为 `timestamp`、`level`、`message`、`name`。从旧的 `/rosout` 迁移时同时改话题名和类型。启用话题白名单时纳入 `/autolink/rosout`。
+
+## 验收
+
+脚本依赖 `websockets` 和 `protobuf`。
 
 ```bash
-python3 scripts/bridge_smoke.py ws://127.0.0.1:8765 channel/chatter
+python3 -c 'import websockets, google.protobuf'
+python3 scripts/bridge_smoke.py ws://127.0.0.1:8765/ /channel/chatter
 ```
 
-脚本检查握手的来源、路径和子协议过滤，以及描述符、话题、图和队列诊断。浏览器来源已获允许时可加 `--origin URL` 验证正向握手。可用 `--service NAME --binary-service` 检查自动公告、分片 RPC、应答解析和无效服务 ID。加上 `--expect-response JSON` 可校验返回字段和值。用 `--asset URI FILE` 检查两种资源响应和读取边界，加上 `--asset-denied URI` 可检查白名单排除的文件。使用 `--help` 查看其余选项。
+前一条确认依赖，后一条对已运行的 Bridge 和已公告话题做握手、频道、订阅、连接图和队列诊断。
 
-### 测量实时话题
+| 附加检查 | 参数 |
+|---|---|
+| Origin 与认证 | `--origin URL`、`--token-file FILE`，自有 CA 时加 `--tls-ca FILE` |
+| 服务应答 | `--service NAME --binary-service`，可加 `--request JSON`、`--expect-response JSON` |
+| 资源字节 | `--asset URI FILE`，排除项用 `--asset-denied URI` |
+| 实时话题 | `--measure-seconds 10 --measure-clients 2` |
 
-```bash
-python3 scripts/bridge_smoke.py ws://127.0.0.1:8765 channel/chatter \
-  --measure-seconds 10 --measure-clients 2
-```
+测量只订阅指定话题，输出每连接的首帧等待、收包速率、服务端发送和丢弃增量，以及末次队列诊断。客户端字节含 13 字节头。服务端计数取采样前后两次诊断，区间与客户端接收略有差异。并发连接数应与工作线程容量匹配。
 
-测量连接只订阅指定话题，输出每个连接的首帧等待时间、收包速率、服务端发送和丢弃计数增量，以及末次诊断的队列状态。客户端字节数包含 13 字节订阅头。服务端计数来自采样前后两次诊断，采样区间与客户端接收区间略有差异。并发连接数应与服务端工作线程容量匹配。认证和 TLS 沿用 `--token-file`、`--origin` 和 `--tls-ca`。
-
-### 使用现有产物验收
-
-CMake 产物中已有 `bin/autolink_bridge` 和 `bin/examples/autolink_example_bridge_fixture` 时，可以执行：
+同一源码版本的 `bin/autolink_bridge` 和 `bin/examples/autolink_example_bridge_fixture` 可用：
 
 ```bash
 python3 scripts/bridge_smoke.py --build-dir build
 ```
 
-脚本只启动现有可执行文件。它在回环地址上运行，使用唯一的测试节点和话题名，并为令牌及资源创建临时目录。测试服务的请求和响应分别来自桥接器未链接的自定义 Protobuf 文件，桥接启动时也不提供描述符集。验收覆盖 JSON 与分片二进制 RPC 返回值、参数写入后的订阅通知、原生订阅者回传的发布内容、服务在宿主仍在线时从目录和连接图撤销、宿主退出时话题撤销，以及握手和资源白名单。独立的 JSON 桥接实例还会检查两个同名类型的不同描述符各自输出正确的字段。
+脚本在回环地址启动这两个程序，使用独立的节点名、话题、令牌和资源目录。测试服务自带描述符，启动 Bridge 时不提供描述符集，以检查发现是否完整。覆盖握手与传输、订阅和 schema、服务与参数、连接图和资源。通过时打印 `Autolink bridge smoke passed`。
 
-TLS 产物可增加 `--tls-certificate server.pem --tls-ca ca.pem`，证书须对 `127.0.0.1` 有效。脚本对 WSS 使用同样的功能用例，同时检查拒绝无令牌的握手。使用现有 Bazel 服务端产物时，可加入 `--bridge-executable bazel-bin/autolink_bridge`，测试 Writer 仍由 `--build-dir` 指定。
+WSS 增加 `--tls-certificate server.pem --tls-ca ca.pem`，证书须对 `127.0.0.1` 有效，并检查无令牌握手被拒绝。已有 Bazel 服务端时用 `--bridge-executable bazel-bin/autolink_bridge`，Writer 仍来自 `--build-dir`。

@@ -93,6 +93,10 @@ public:
         return role_attr_.channel_id();
     }
 
+    uint64_t GetWriterId() const {
+        return role_attr_.id();
+    }
+
     /**
      * @brief Is Writer initialized?
      *

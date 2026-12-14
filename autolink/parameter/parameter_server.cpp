@@ -42,6 +42,9 @@ ParameterServer::ParameterServer(const std::shared_ptr<Node>& node)
                 AINFO << "GetParameterService: [" << request->value()
                       << "] not set";
             }
+            if (event_writer_) {
+                FillVersion(response->mutable_version());
+            }
         });
 
     set_parameter_service_ = node_->CreateService<Param, BoolResult>(
@@ -71,7 +74,15 @@ ParameterServer::ParameterServer(const std::shared_ptr<Node>& node)
                 auto param = response->add_param();
                 param->CopyFrom(item.second);
             }
+            if (event_writer_) {
+                FillVersion(response->mutable_version());
+            }
         });
+}
+
+void ParameterServer::FillVersion(proto::ParameterVersion* version) const {
+    version->set_writer_id(event_writer_->GetWriterId());
+    version->set_revision(revision_);
 }
 
 void ParameterServer::SetParameter(const Parameter& parameter) {
@@ -80,11 +91,15 @@ void ParameterServer::SetParameter(const Parameter& parameter) {
 
 void ParameterServer::SetParameterProto(const Param& parameter) {
     std::lock_guard<std::mutex> lock(param_map_mutex_);
-    param_map_[parameter.name()] = parameter;
+    auto& stored = param_map_[parameter.name()];
+    stored = parameter;
+    stored.clear_version();
+    ++revision_;
     // Keep publication in the same order as concurrent parameter mutations.
-    if (event_writer_ && parameter.ByteSizeLong() < MAX_PARAMETER_EVENT_BYTES) {
+    if (event_writer_ && stored.ByteSizeLong() < MAX_PARAMETER_EVENT_BYTES) {
         proto::ParameterEvent event;
-        *event.mutable_updated() = parameter;
+        *event.mutable_updated() = stored;
+        FillVersion(event.mutable_version());
         if (event.ByteSizeLong() <= MAX_PARAMETER_EVENT_BYTES) {
             event_writer_->Write(event);
         }
@@ -93,10 +108,14 @@ void ParameterServer::SetParameterProto(const Param& parameter) {
 
 void ParameterServer::UnsetParameter(const std::string& parameter_name) {
     std::lock_guard<std::mutex> lock(param_map_mutex_);
-    if (param_map_.erase(parameter_name) && event_writer_ &&
-        parameter_name.size() < MAX_PARAMETER_EVENT_BYTES) {
+    if (!param_map_.erase(parameter_name)) {
+        return;
+    }
+    ++revision_;
+    if (event_writer_ && parameter_name.size() < MAX_PARAMETER_EVENT_BYTES) {
         proto::ParameterEvent event;
         event.mutable_removed()->set_value(parameter_name);
+        FillVersion(event.mutable_version());
         if (event.ByteSizeLong() <= MAX_PARAMETER_EVENT_BYTES) {
             event_writer_->Write(event);
         }

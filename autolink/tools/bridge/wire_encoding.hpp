@@ -40,6 +40,9 @@ inline void WriteUint64LE(uint8_t* buf, uint64_t val) {
     }
 }
 
+inline constexpr char kAssetBackpressure[] =
+    "Asset response queue is full. Retry after reading pending responses.";
+
 inline std::optional<uint32_t> BinaryAssetRequestId(
     const nlohmann::json& request) {
     if (!request.contains("op") || request["op"] != "fetchAsset" ||

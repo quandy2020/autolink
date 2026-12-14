@@ -55,7 +55,7 @@ private:
     };
 
     void RemoveReader(const std::string& topic, ChannelEntry& entry);
-    void RefreshTopology(bool graph_requested);
+    void RefreshTopology(bool graph_requested, uint64_t graph_epoch);
     void CreateReader(const std::string& topic, ChannelEntry& entry);
     void AddMetricsChannels();
     void PublishMetrics(const bridge::WebSocketServer::Demand& demand,
@@ -76,7 +76,7 @@ private:
     bridge::ChannelId system_info_channel_ = 0;
     bridge::ChannelId client_count_channel_ = 0;
     uint64_t demand_revision_ = 0;
-    bool graph_requested_ = false;
+    uint64_t graph_epoch_ = 0;
 };
 
 }  // namespace tools
