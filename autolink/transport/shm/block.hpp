@@ -47,6 +47,7 @@ public:
     uint64_t generation() const {
         return generation_.load(std::memory_order_acquire);
     }
+    void ReleaseReadLock();
 
     static const int32_t kRWLockFree;
     static const int32_t kWriteExclusive;
@@ -54,6 +55,9 @@ public:
 
 private:
     bool TryLockForWrite();
+    // Drop stale readers (Foxglove holding every block) and take exclusive
+    // write. No-op if the block is free or already being written.
+    bool StealWriteLockFromReaders();
     bool TryLockForRead(uint64_t expected_gen = 0);
     // Releases exclusive write lock; when `published` is true, bumps generation_
     // so readers can detect ABA/wrap-around in O(1). Returns new generation.
@@ -62,7 +66,6 @@ private:
     // lock (+1) while bumping generation_, enabling zero-copy handoff to
     // in-process subscribers without any overwrite window.
     uint64_t ConvertWriteToReadLock();
-    void ReleaseReadLock();
 
     std::atomic<int32_t> lock_num_ = {0};
     std::atomic<uint64_t> generation_ = {0};

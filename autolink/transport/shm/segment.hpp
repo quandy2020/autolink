@@ -37,6 +37,9 @@ struct WritableBlock {
     Block* block = nullptr;
     uint8_t* buf = nullptr;
     uint64_t generation = 0;
+    // Adapter may drop the read lock after copying out of SHM; the
+    // shared_ptr deleter then skips a second ReleaseReadLock.
+    mutable bool hold_read_lock = false;
 };
 using ReadableBlock = WritableBlock;
 

@@ -92,9 +92,16 @@ const uint64_t ShmConf::MESSAGE_SIZE_8M = 1024 * 1024 * 8;
 const uint32_t ShmConf::BLOCK_NUM_16M = 16;
 const uint64_t ShmConf::MESSAGE_SIZE_16M = 1024 * 1024 * 16;
 
-// OccupancyGrid for museum SLAM is ~50 MiB. 8 blocks × 64 MiB ≈ 512 MiB/channel.
+const uint32_t ShmConf::BLOCK_NUM_64M = 16;
+const uint64_t ShmConf::MESSAGE_SIZE_64M = 1024ull * 1024ull * 64ull;
+
+const uint32_t ShmConf::BLOCK_NUM_128M = 8;
+const uint64_t ShmConf::MESSAGE_SIZE_128M = 1024ull * 1024ull * 128ull;
+
+// OccupancyGrid ~50 MiB; Voxel-SLAM /map_pmap can exceed 64 MiB.
+// Ceiling tracks real_msg_size; default max is 256 MiB.
 const uint32_t ShmConf::BLOCK_NUM_MORE = 8;
-const uint64_t ShmConf::MESSAGE_SIZE_MORE = 1024ull * 1024ull * 64ull;
+const uint64_t ShmConf::MESSAGE_SIZE_MORE = 1024ull * 1024ull * 256ull;
 
 uint64_t ShmConf::MaxCeilingMessageSize() {
     if (const char* env = std::getenv("AUTOLINK_SHM_MAX_MSG_SIZE")) {
@@ -116,10 +123,23 @@ uint64_t ShmConf::GetCeilingMessageSize(const uint64_t& real_msg_size) {
         ceiling_msg_size = MESSAGE_SIZE_1M;
     } else if (real_msg_size <= MESSAGE_SIZE_8M) {
         ceiling_msg_size = MESSAGE_SIZE_8M;
-    } else if (real_msg_size <= MESSAGE_SIZE_16M) {
-        ceiling_msg_size = MESSAGE_SIZE_16M;
+    } else if (real_msg_size <= MESSAGE_SIZE_64M) {
+        // Skip the 16 MiB tier: Voxel-SLAM maps grow through it and Foxglove
+        // holds all 16 blocks. 8–64 MiB uses 64 MiB blocks.
+        ceiling_msg_size = MESSAGE_SIZE_64M;
+    } else if (real_msg_size <= MESSAGE_SIZE_128M) {
+        ceiling_msg_size = MESSAGE_SIZE_128M;
     } else {
-        ceiling_msg_size = MaxCeilingMessageSize();
+        const uint64_t max_c = MaxCeilingMessageSize();
+        // Exact real_msg_size recreates SHM on every growing /argus/cloud_map
+        // write; Autoviz then reads a truncated previous mapping.
+        constexpr uint64_t kBucket = 16ull * 1024ull * 1024ull;
+        uint64_t rounded =
+            ((real_msg_size + kBucket - 1ull) / kBucket) * kBucket;
+        if (rounded < real_msg_size) {
+            rounded = max_c;
+        }
+        ceiling_msg_size = std::min(rounded, max_c);
     }
     return ceiling_msg_size;
 }
@@ -146,6 +166,12 @@ uint32_t ShmConf::GetBlockNum(const uint64_t& ceiling_msg_size) {
         case MESSAGE_SIZE_16M:
             num = BLOCK_NUM_16M;
             break;
+        case MESSAGE_SIZE_64M:
+            num = BLOCK_NUM_64M;
+            break;
+        case MESSAGE_SIZE_128M:
+            num = BLOCK_NUM_128M;
+            break;
         case MESSAGE_SIZE_MORE:
             num = BLOCK_NUM_MORE;
             break;
@@ -157,7 +183,7 @@ uint32_t ShmConf::GetBlockNum(const uint64_t& ceiling_msg_size) {
                 const uint64_t buf = ceiling_msg_size + MESSAGE_INFO_SIZE;
                 num = static_cast<uint32_t>(
                     std::max<uint64_t>(4, std::min<uint64_t>(
-                                             BLOCK_NUM_MORE, kBudget / buf)));
+                                             BLOCK_NUM_64M, kBudget / buf)));
             } else {
                 AERROR << "unknown ceiling_msg_size[" << ceiling_msg_size
                        << "]";

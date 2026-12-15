@@ -257,14 +257,60 @@ foxglove::PackedElementField::NumericType PackType(int datatype) {
     }
 }
 
+// One foxglove.PointCloud frame must stay inside the 16 MiB binary limit.
+// Stride-thin packed points above this budget; smaller clouds are copied whole.
+constexpr std::size_t kPointCloudByteBudget = 4u * 1024u * 1024u;
+
+bool ThinCloud(const std::string& data, std::size_t point_step, std::string* out) {
+    if (point_step == 0 || data.size() <= kPointCloudByteBudget) {
+        return false;
+    }
+    if (point_step > kPointCloudByteBudget) {
+        if (data.size() < point_step) {
+            return false;
+        }
+        out->assign(data.data(), point_step);
+        return true;
+    }
+    const std::size_t points = data.size() / point_step;
+    const std::size_t max_points = kPointCloudByteBudget / point_step;
+    if (points <= max_points) {
+        return false;
+    }
+    const std::size_t step = (points + max_points - 1) / max_points;
+    const std::size_t kept = (points + step - 1) / step;
+    out->resize(kept * point_step);
+    for (std::size_t index = 0, count = 0; index < points; index += step, ++count) {
+        std::memcpy(out->data() + count * point_step,
+                    data.data() + index * point_step, point_step);
+    }
+    return true;
+}
+
 bool EncodePointCloud(const Message& source, std::string* out) {
     foxglove::PointCloud cloud;
     const auto* header = Child(source, "header");
     CopyStamp(header, cloud.mutable_timestamp());
     cloud.set_frame_id(FrameId(header));
     cloud.mutable_pose()->mutable_orientation()->set_w(1);
-    cloud.set_point_stride(static_cast<uint32_t>(Number(source, "point_step")));
-    cloud.set_data(Text(source, "data"));
+    const auto point_step = static_cast<uint32_t>(Number(source, "point_step"));
+    cloud.set_point_stride(point_step);
+    std::string scratch;
+    const std::string* bytes = nullptr;
+    if (const auto* field = Find(source, "data")) {
+        if (field->cpp_type() == FieldDescriptor::CPPTYPE_STRING) {
+            bytes = &source.GetReflection()->GetStringReference(source, field,
+                                                                &scratch);
+        }
+    }
+    if (bytes) {
+        std::string thinned;
+        if (ThinCloud(*bytes, point_step, &thinned)) {
+            cloud.set_data(std::move(thinned));
+        } else {
+            cloud.set_data(*bytes);
+        }
+    }
     const auto* fields = Find(source, "fields");
     if (fields) {
         const auto* reflection = source.GetReflection();

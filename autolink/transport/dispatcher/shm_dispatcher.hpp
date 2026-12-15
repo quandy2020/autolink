@@ -46,6 +46,16 @@ using autolink::base::AtomicRWLock;
 using autolink::base::ReadLockGuard;
 using autolink::base::WriteLockGuard;
 
+inline void ReleaseCopiedShmBlock(const std::shared_ptr<ReadableBlock>& rb) {
+    if (rb == nullptr || !rb->hold_read_lock || rb->block == nullptr) {
+        return;
+    }
+    rb->block->ReleaseReadLock();
+    rb->hold_read_lock = false;
+}
+
+constexpr uint64_t kMaxShmParseBytes = 256ull << 20;
+
 class ShmDispatcher : public Dispatcher
 {
 public:
@@ -232,7 +242,8 @@ void ShmDispatcher::AddListener(const RoleAttributes& self_attr,
                 listener(msg, msg_info);
             } else {
                 auto msg = std::make_shared<MessageT>();
-                if (raw_size >
+                if (raw_size > kMaxShmParseBytes ||
+                    raw_size >
                     static_cast<uint64_t>(std::numeric_limits<int>::max())) {
                     AWARN << "shm msg_size too large: " << raw_size;
                     return;
@@ -240,6 +251,7 @@ void ShmDispatcher::AddListener(const RoleAttributes& self_attr,
                 RETURN_IF(!message::ParseFromArray(rb->buf,
                                                    static_cast<int>(raw_size),
                                                    msg.get()));
+                ReleaseCopiedShmBlock(rb);
                 listener(msg, msg_info);
             }
         };
@@ -323,7 +335,8 @@ void ShmDispatcher::AddListener(const RoleAttributes& self_attr,
                 listener(msg, msg_info);
             } else {
                 auto msg = std::make_shared<MessageT>();
-                if (raw_size >
+                if (raw_size > kMaxShmParseBytes ||
+                    raw_size >
                     static_cast<uint64_t>(std::numeric_limits<int>::max())) {
                     AWARN << "shm msg_size too large: " << raw_size;
                     return;
@@ -331,6 +344,7 @@ void ShmDispatcher::AddListener(const RoleAttributes& self_attr,
                 RETURN_IF(!message::ParseFromArray(rb->buf,
                                                    static_cast<int>(raw_size),
                                                    msg.get()));
+                ReleaseCopiedShmBlock(rb);
                 listener(msg, msg_info);
             }
         };

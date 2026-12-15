@@ -267,7 +267,6 @@ bool XsiSegment::OpenOnly() {
 
     if (i != conf_.block_num() || ai != ShmConf::ARENA_BLOCK_NUM) {
         AERROR << "open only failed.";
-        state_->~State();
         state_ = nullptr;
         blocks_ = nullptr;
         arena_blocks_ = nullptr;
@@ -281,7 +280,6 @@ bool XsiSegment::OpenOnly() {
         }
         shmdt(managed_shm_);
         managed_shm_ = nullptr;
-        shmctl(shmid, IPC_RMID, 0);
         return false;
     }
 

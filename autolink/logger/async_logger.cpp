@@ -120,7 +120,7 @@ void AsyncLogger::FlushBuffer(const std::unique_ptr<std::deque<Msg>>& buffer) {
             module_logger_map_[module_name]->SetSymlinkBasename(
                 module_name.c_str());
         }
-        const bool force_flush = msg.level > 0;
+        const bool force_flush = msg.level > 0 || FLAGS_logbufsecs <= 0;
         module_logger_map_.find(module_name)
             ->second->Write(force_flush, msg.ts, msg.message.data(),
                             static_cast<int>(msg.message.size()));

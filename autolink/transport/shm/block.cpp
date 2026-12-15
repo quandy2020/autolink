@@ -40,6 +40,15 @@ bool Block::TryLockForWrite() {
     return true;
 }
 
+bool Block::StealWriteLockFromReaders() {
+    int32_t lock_num = lock_num_.load(std::memory_order_acquire);
+    if (lock_num <= kRWLockFree) {
+        return false;
+    }
+    lock_num_.store(kWriteExclusive, std::memory_order_release);
+    return true;
+}
+
 bool Block::TryLockForRead(uint64_t expected_gen) {
     int32_t lock_num = lock_num_.load(std::memory_order_acquire);
     if (lock_num < kRWLockFree) {

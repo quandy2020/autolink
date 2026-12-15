@@ -280,7 +280,6 @@ bool PosixSegment::OpenOnly() {
 
     if (i != conf_.block_num() || ai != ShmConf::ARENA_BLOCK_NUM) {
         AERROR << "open only failed.";
-        state_->~State();
         state_ = nullptr;
         blocks_ = nullptr;
         arena_blocks_ = nullptr;
@@ -292,9 +291,8 @@ bool PosixSegment::OpenOnly() {
             std::lock_guard<std::mutex> lg(arena_block_buf_lock_);
             arena_block_buf_addrs_.clear();
         }
-        munmap(managed_shm_, conf_.managed_shm_size());
+        munmap(managed_shm_, static_cast<size_t>(file_attr.st_size));
         managed_shm_ = nullptr;
-        shm_unlink(shm_name_.c_str());
         return false;
     }
 

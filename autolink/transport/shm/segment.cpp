@@ -17,6 +17,7 @@
 #include "autolink/transport/shm/segment.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <thread>
 
 #include "autolink/common/log.hpp"
@@ -84,7 +85,7 @@ bool Segment::AcquireBlockToWrite(std::size_t msg_size,
 
     const int32_t index = GetNextWritableBlockIndex();
     if (index < 0) {
-        AERROR << "acquire writable shm block failed (all blocks busy).";
+        AERROR_EVERY(50) << "acquire writable shm block failed (all blocks busy).";
         return false;
     }
     writable_block->index = static_cast<uint32_t>(index);
@@ -149,31 +150,41 @@ bool Segment::AcquireBlockToRead(ReadableBlock* readable_block) {
         return false;
     }
 
-    auto index = readable_block->index;
-    if (index >= conf_.block_num()) {
-        AERROR << "invalid block_index[" << index << "].";
-        return false;
+    // Recreate() unlinks the previous mapping and can shrink block_num
+    // (16 MiB → 16 blocks, 128 MiB → 8). Remap before the index check so
+    // a still-valid old index is not rejected, and stale notifier indices
+    // from the previous layout are dropped without an error flood.
+    if (state_ != nullptr && state_->need_remap()) {
+        if (!Remap()) {
+            AERROR << "segment update failed.";
+            return false;
+        }
     }
 
-    bool result = true;
-    if (state_->need_remap()) {
-        result = Remap();
-    }
-
-    if (!result) {
-        AERROR << "segment update failed.";
-        return false;
-    }
-
-    if (index >= block_buf_addrs_.size()) {
+    const auto index = readable_block->index;
+    if (index >= conf_.block_num() || index >= block_buf_addrs_.size()) {
+        AWARN_EVERY(50) << "stale shm block_index[" << index
+                        << "] block_num=" << conf_.block_num();
         return false;
     }
 
     if (!blocks_[index].TryLockForRead(readable_block->generation)) {
         return false;
     }
+    const uint64_t payload = blocks_[index].msg_size();
+    const uint64_t info = blocks_[index].msg_info_size();
+    if (payload > conf_.block_buf_size() ||
+        info > conf_.block_buf_size() ||
+        payload + info > conf_.block_buf_size()) {
+        blocks_[index].ReleaseReadLock();
+        AWARN_EVERY(50) << "shm payload exceeds block cap payload=" << payload
+                        << " info=" << info
+                        << " cap=" << conf_.block_buf_size();
+        return false;
+    }
     readable_block->block = blocks_ + index;
     readable_block->buf = block_buf_addrs_[index];
+    readable_block->hold_read_lock = true;
     return true;
 }
 
@@ -217,6 +228,10 @@ void Segment::ReleaseArenaReadBlock(const ReadableBlock& readable_block) {
 }
 
 void Segment::ReleaseReadBlock(const ReadableBlock& readable_block) {
+    if (!readable_block.hold_read_lock) {
+        return;
+    }
+    readable_block.hold_read_lock = false;
     auto index = readable_block.index;
     if (index >= conf_.block_num()) {
         return;
@@ -338,22 +353,23 @@ bool Segment::Recreate(const uint64_t& msg_size) {
 
 int32_t Segment::GetNextWritableBlockIndex() {
     const auto block_num = conf_.block_num();
-    // Deterministic bounded CAS sweep (2 passes max): O(1) in steady state,
-    // never stalls publisher threads when slow readers pin chunks.
-    const uint32_t max_tries = std::max<uint32_t>(block_num * 2u, 16u);
-    for (uint32_t n = 0; n < max_tries; ++n) {
-        uint32_t try_idx = state_->FetchAddSeq(1) % block_num;
+    if (block_num == 0) {
+        return -1;
+    }
+    // One sequential pass from the next sequence index. Random CAS with
+    // replacement (old 2×block_num tries) missed the only free slot when
+    // block_num is 8 and Foxglove still holds the other seven.
+    const uint32_t start = state_->FetchAddSeq(1) % block_num;
+    for (uint32_t n = 0; n < block_num; ++n) {
+        const uint32_t try_idx = (start + n) % block_num;
         if (blocks_[try_idx].TryLockForWrite()) {
             return static_cast<int32_t>(try_idx);
         }
-#if defined(__x86_64__) || defined(__i386__)
-        __builtin_ia32_pause();
-#elif defined(__aarch64__) || defined(__arm__)
-        asm volatile("yield" ::: "memory");
-#endif
     }
-    AERROR << "no writable shm block after " << max_tries
-           << " tries (block_num=" << block_num << ")";
+    // Do not steal a reader-held block: Foxglove/bridge parse in place, and
+    // overwriting that buffer is a SIGSEGV in the reader.
+    AWARN_EVERY(50) << "no writable shm block (block_num=" << block_num
+                    << ")";
     return -1;
 }
 

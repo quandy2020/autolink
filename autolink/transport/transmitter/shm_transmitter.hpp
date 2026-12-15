@@ -221,7 +221,7 @@ bool ShmTransmitter<M>::Transmit(const M& msg, const MessageInfo& msg_info) {
         // std::size_t msg_size = sizeof(message::ArenaMessageWrapper);
         std::size_t msg_size = 1024;
         if (!segment_->AcquireArenaBlockToWrite(msg_size, &arena_wb)) {
-            AERROR << "acquire block failed.";
+            AWARN_EVERY(50) << "acquire block failed.";
             return false;
         }
 
@@ -266,7 +266,7 @@ bool ShmTransmitter<M>::Transmit(const M& msg, const MessageInfo& msg_info) {
         if (serialized_receiver_count_.load() > 0) {
             std::size_t msg_size = message::ByteSize(msg);
             if (!segment_->AcquireBlockToWrite(msg_size, &wb)) {
-                AERROR << "acquire block failed.";
+                AWARN_EVERY(50) << "acquire block failed.";
                 return false;
             }
 
@@ -300,7 +300,7 @@ bool ShmTransmitter<M>::Transmit(const M& msg, const MessageInfo& msg_info) {
             msg_size = message::ByteSize(msg);
         }
         if (!segment_->AcquireBlockToWrite(msg_size, &wb)) {
-            AERROR << "acquire block failed.";
+            AWARN_EVERY(50) << "acquire block failed.";
             return false;
         }
 

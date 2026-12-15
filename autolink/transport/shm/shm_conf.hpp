@@ -44,7 +44,7 @@ public:
         return managed_shm_size_;
     }
 
-    /** Largest per-message ceiling: env AUTOLINK_SHM_MAX_MSG_SIZE, else 64 MiB. */
+    /** Largest per-message ceiling: env AUTOLINK_SHM_MAX_MSG_SIZE, else 256 MiB. */
     static uint64_t MaxCeilingMessageSize();
 
     // For arena msg
@@ -78,13 +78,19 @@ private:
     // For message 100K-1M
     static const uint32_t BLOCK_NUM_1M;
     static const uint64_t MESSAGE_SIZE_1M;
-    // For message 1M-6M
+    // For message 1M-8M
     static const uint32_t BLOCK_NUM_8M;
     static const uint64_t MESSAGE_SIZE_8M;
-    // For message 6M-10M
+    // 16 MiB kept for MaxCeiling env floor / leftover segments.
     static const uint32_t BLOCK_NUM_16M;
     static const uint64_t MESSAGE_SIZE_16M;
-    // For message 10M+
+    // For message 8M-64M (Voxel-SLAM /argus/cloud_map); 16 MiB tier skipped
+    static const uint32_t BLOCK_NUM_64M;
+    static const uint64_t MESSAGE_SIZE_64M;
+    // For message 64M-128M
+    static const uint32_t BLOCK_NUM_128M;
+    static const uint64_t MESSAGE_SIZE_128M;
+    // For message 128M+
     static const uint32_t BLOCK_NUM_MORE;
     static const uint64_t MESSAGE_SIZE_MORE;
 };

@@ -55,7 +55,7 @@ CMake 启用 `AUTOLINK_BUILD_TOOLS` 并关闭 `AUTOLINK_BUILD_CLI` 时，只生�
 | `visualization_msgs/Marker`、`MarkerArray` | `foxglove.SceneUpdate` |
 | `autolink.proto.Log` | `foxglove.Log` |
 
-`foxglove.Odometry` 含位姿和机体速度。Foxglove 3D 面板不绘制该 schema；位姿使用同帧的 `PoseInFrame` 或 `SceneUpdate`。`/autolink/rosout` 在此协议下由 Log 面板读取。
+打包点超过 4 MiB 的 `PointCloud2` 按 `point_step` 等间隔抽稀后再编码，字段布局不变，单帧落在 16 MiB 二进制上限内。`foxglove.Odometry` 含位姿和机体速度。Foxglove 3D 面板不绘制该 schema；位姿使用同帧的 `PoseInFrame` 或 `SceneUpdate`。`/autolink/rosout` 在此协议下由 Log 面板读取。
 
 ## 配置
 

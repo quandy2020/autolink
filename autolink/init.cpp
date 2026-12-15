@@ -93,6 +93,13 @@ void InitLogger(const char* binary_name) {
         google::SetLogDestination(google::WARNING, "");
         google::SetLogDestination(google::FATAL, "");
     }
+    // Launch consoles follow stderr. INFO otherwise sits in ~/.autonomy/log
+    // until logbufsecs (30s) or 1 MiB, which looks like "no output".
+    FLAGS_logbufsecs = 0;
+    FLAGS_colorlogtostderr = true;
+    if (!FLAGS_logtostderr) {
+        FLAGS_alsologtostderr = true;
+    }
 
     // Init async logger for all severities so WARN/ERROR/FATAL also fan out.
     async_logger = new ::autolink::logger::AsyncLogger(
