@@ -29,6 +29,8 @@ autoviz --bridge-url ws://127.0.0.1:8765/ \
 2. 在远程频道列表确认话题，再打开对应面板。频道缺失时检查 Writer 是否已被发现，以及话题白名单。
 3. 服务、参数和资源各自配置白名单，连通后用一项测试操作验证。
 
+Autoviz 侧由 `RemoteBridgeClient`（`autoviz/bridge/`）实现，按 `serverInfo.capabilities` 选择操作。协议对照见 [远程 Bridge 客户端](../../../../autoviz/docs/architecture/remote-bridge.md)。Service 面板使用二进制 protobuf 调用；JSON `callService` 由同一客户端 API 提供。无 `clientPublishAck` 时发布走二进制 opcode `0x01`。
+
 ### 构建
 
 CMake 启用 `AUTOLINK_BUILD_TOOLS` 并关闭 `AUTOLINK_BUILD_CLI` 时，只生成独立 Bridge，配置阶段不查找 Curses。Bazel 目标为 `//:autolink_bridge`。两个入口都用宿主机 `patch`，给固定版本的 CivetWeb 加上帧长度和读写期限补丁。
