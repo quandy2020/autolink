@@ -51,12 +51,12 @@ public:
     void Enable() override;
     void Disable() override;
 
-    void Enable(const RoleAttributes& opposite_attr);
-    void Disable(const RoleAttributes& opposite_attr);
+    void Enable(const RoleAttributes& opposite_attr) override;
+    void Disable(const RoleAttributes& opposite_attr) override;
 
     bool Transmit(const MessagePtr& msg, const MessageInfo& msg_info) override;
 
-    bool AcquireMessage(std::shared_ptr<M>& msg);
+    bool AcquireMessage(std::shared_ptr<M>& msg) override;
 
     // iceoryx-style zero-copy SHM loan / publish for trivially-copyable POD
     // types and variable-size ZeroCopyBuffer.
