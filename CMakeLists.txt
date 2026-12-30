@@ -149,4 +149,12 @@ endif()
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/cmake/AutolinkConfig.cmake"
   DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Autolink")
 
+# Export public transitive dependencies for downstream find_package(Autolink).
+set_property(DIRECTORY "${PROJECT_SOURCE_DIR}" APPEND PROPERTY
+  AUTOCMAKE_PUBLIC_DEPENDENCIES "find_dependency(Threads)")
+if(TARGET glog::glog)
+  set_property(DIRECTORY "${PROJECT_SOURCE_DIR}" APPEND PROPERTY
+    AUTOCMAKE_PUBLIC_DEPENDENCIES "find_dependency(glog)")
+endif()
+
 autocmake_package()

@@ -54,6 +54,7 @@ public:
     void Enable(const RoleAttributes& opposite_attr) override;
     void Disable(const RoleAttributes& opposite_attr) override;
 
+    using Transmitter<M>::Transmit;
     bool Transmit(const MessagePtr& msg, const MessageInfo& msg_info) override;
 
     bool AcquireMessage(std::shared_ptr<M>& msg) override;
@@ -61,6 +62,7 @@ public:
     // iceoryx-style zero-copy SHM loan / publish for trivially-copyable POD
     // types and variable-size ZeroCopyBuffer.
     LoanedMessage<M> Loan(size_t payload_bytes = 0) override;
+    using Transmitter<M>::Publish;
     bool Publish(LoanedMessage<M>&& loan, const MessageInfo& msg_info) override;
     bool PublishWithLocalRef(LoanedMessage<M>&& loan,
                              const MessageInfo& msg_info,

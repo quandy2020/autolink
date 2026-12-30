@@ -41,9 +41,10 @@ public:
     void Enable(const RoleAttributes& opposite_attr) override;
     void Disable(const RoleAttributes& opposite_attr) override;
 
+    using Transmitter<M>::Transmit;
     bool Transmit(const MessagePtr& msg, const MessageInfo& msg_info) override;
 
-    bool AcquireMessage(std::shared_ptr<M>& msg);
+    bool AcquireMessage(std::shared_ptr<M>& msg) override;
 
 private:
     uint64_t channel_id_;
@@ -51,7 +52,7 @@ private:
 };
 
 template <typename M>
-bool IntraTransmitter<M>::AcquireMessage(std::shared_ptr<M>& msg) {
+bool IntraTransmitter<M>::AcquireMessage(std::shared_ptr<M>& /*msg*/) {
     return false;
 }
 
