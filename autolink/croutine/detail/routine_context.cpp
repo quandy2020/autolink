@@ -16,6 +16,8 @@
 
 #include "autolink/croutine/detail/routine_context.hpp"
 
+#include <cstring>
+
 namespace autolink {
 namespace croutine {
 

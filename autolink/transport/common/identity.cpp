@@ -16,6 +16,7 @@
 
 #include "autolink/transport/common/identity.hpp"
 
+#include <cstring>
 #include <random>
 
 #include "autolink/common/util.hpp"

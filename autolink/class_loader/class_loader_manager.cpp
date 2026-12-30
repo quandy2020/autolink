@@ -15,6 +15,8 @@
  *****************************************************************************/
 #include "autolink/class_loader/class_loader_manager.hpp"
 
+#include <algorithm>
+
 namespace autolink {
 namespace class_loader {
 
