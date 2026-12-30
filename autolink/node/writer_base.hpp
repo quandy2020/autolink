@@ -73,7 +73,7 @@ public:
      *
      * @param readers result vector of RoleAttributes
      */
-    virtual void GetReaders(std::vector<proto::RoleAttributes>* readers) {}
+    virtual void GetReaders(std::vector<proto::RoleAttributes>* /*readers*/) {}
 
     /**
      * @brief Get Writer's Channel name
@@ -89,7 +89,7 @@ public:
      *
      * @return const uint64_t& const reference to the channel id
      */
-    const uint64_t GetChannelId() const {
+    uint64_t GetChannelId() const {
         return role_attr_.channel_id();
     }
 

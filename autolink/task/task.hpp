@@ -17,6 +17,7 @@
 #pragma once
 
 #include <future>
+#include <type_traits>
 #include <utility>
 
 #include "autolink/task/task_manager.hpp"
@@ -27,7 +28,7 @@ using autolink::common::GlobalData;
 
 template <typename F, typename... Args>
 static auto Async(F&& f, Args&&... args)
-    -> std::future<typename std::result_of<F(Args...)>::type> {
+    -> std::future<std::invoke_result_t<F, Args...>> {
     return GlobalData::Instance()->IsRealityMode()
                ? TaskManager::Instance()->Enqueue(std::forward<F>(f),
                                                   std::forward<Args>(args)...)

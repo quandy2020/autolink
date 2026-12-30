@@ -41,10 +41,10 @@ public:
 
     virtual ~ComponentBase() {}
 
-    virtual bool Initialize(const ComponentConfig& config) {
+    virtual bool Initialize(const ComponentConfig& /*config*/) {
         return false;
     }
-    virtual bool Initialize(const TimerComponentConfig& config) {
+    virtual bool Initialize(const TimerComponentConfig& /*config*/) {
         return false;
     }
     virtual void Shutdown() {

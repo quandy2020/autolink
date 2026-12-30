@@ -195,7 +195,9 @@ void ShmDispatcher::AddListener(const RoleAttributes& self_attr,
             auto segment = arena_manager->GetSegment(self_attr.channel_id());
             auto msg_addr = reinterpret_cast<uint64_t>(msg_p);
             msg.reset(reinterpret_cast<MessageT*>(msg_addr),
-                      [arena_manager, segment, msg_wrapper](MessageT* p) {
+                      [segment, msg_wrapper](MessageT* /*p*/) {
+                          (void)segment;
+                          (void)msg_wrapper;
                           // fprintf(stderr, "msg deleter invoked\n");
                           // auto related_blocks =
                           //     arena_manager->GetMessageRelatedBlocks(msg_wrapper.get());
@@ -289,7 +291,9 @@ void ShmDispatcher::AddListener(const RoleAttributes& self_attr,
             auto segment = arena_manager->GetSegment(self_attr.channel_id());
             auto msg_addr = reinterpret_cast<uint64_t>(msg_p);
             msg.reset(reinterpret_cast<MessageT*>(msg_addr),
-                      [arena_manager, segment, msg_wrapper](MessageT* p) {
+                      [segment, msg_wrapper](MessageT* /*p*/) {
+                          (void)segment;
+                          (void)msg_wrapper;
                           // fprintf(stderr, "msg deleter invoked\n");
                           // auto related_blocks =
                           //     arena_manager->GetMessageRelatedBlocks(msg_wrapper.get());

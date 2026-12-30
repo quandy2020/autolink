@@ -106,7 +106,8 @@ void InitLogger(const char* binary_name) {
         google::base::GetLogger(google::INFO));
     for (int severity = google::GLOG_INFO; severity <= google::GLOG_FATAL;
          ++severity) {
-        google::base::SetLogger(severity, async_logger);
+        google::base::SetLogger(static_cast<google::LogSeverity>(severity),
+                                async_logger);
     }
     async_logger->Start();
 }

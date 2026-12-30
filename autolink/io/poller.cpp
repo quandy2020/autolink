@@ -17,7 +17,12 @@
 #include "autolink/io/poller.hpp"
 
 #include <fcntl.h>
+#if defined(__APPLE__)
+#include <sys/event.h>
+#include <sys/time.h>
+#else
 #include <sys/epoll.h>
+#endif
 #include <unistd.h>
 
 #include <csignal>
@@ -112,11 +117,19 @@ bool Poller::Unregister(const PollRequest& req) {
 }
 
 bool Poller::Init() {
+#if defined(__APPLE__)
+    epoll_fd_ = kqueue();
+    if (epoll_fd_ < 0) {
+        AERROR << "kqueue create failed, " << strerror(errno);
+        return false;
+    }
+#else
     epoll_fd_ = epoll_create(kPollSize);
     if (epoll_fd_ < 0) {
         AERROR << "epoll create failed, " << strerror(errno);
         return false;
     }
+#endif
 
     // create pipe, and set nonblock
     if (pipe(pipe_fd_) == -1) {
@@ -185,10 +198,25 @@ void Poller::Clear() {
 }
 
 void Poller::Poll(int timeout_ms) {
+#if defined(__APPLE__)
+    std::vector<struct kevent> evt(static_cast<std::size_t>(kPollSize));
+    timespec ts{};
+    timespec* ts_ptr = nullptr;
+    if (timeout_ms >= 0) {
+        ts.tv_sec = timeout_ms / 1000;
+        ts.tv_nsec = (timeout_ms % 1000) * 1000000L;
+        ts_ptr = &ts;
+    }
+    auto before_time_ns = Time::Now().ToNanosecond();
+    int ready_num =
+        kevent(epoll_fd_, nullptr, 0, evt.data(), kPollSize, ts_ptr);
+    auto after_time_ns = Time::Now().ToNanosecond();
+#else
     epoll_event evt[kPollSize];
     auto before_time_ns = Time::Now().ToNanosecond();
     int ready_num = epoll_wait(epoll_fd_, evt, kPollSize, timeout_ms);
     auto after_time_ns = Time::Now().ToNanosecond();
+#endif
     int interval_ms =
         static_cast<int>((after_time_ns - before_time_ns) / 1000000);
     if (interval_ms == 0) {
@@ -220,9 +248,26 @@ void Poller::Poll(int timeout_ms) {
 
     if (ready_num > 0) {
         for (int i = 0; i < ready_num; ++i) {
+#if defined(__APPLE__)
+            int fd = static_cast<int>(evt[i].ident);
+            uint32_t events = 0;
+            if (evt[i].filter == EVFILT_READ) {
+                events |= EPOLLIN;
+            } else if (evt[i].filter == EVFILT_WRITE) {
+                events |= EPOLLOUT;
+            }
+            if (evt[i].flags & EV_EOF) {
+                events |= EPOLLHUP;
+            }
+            if (evt[i].flags & EV_ERROR) {
+                events |= EPOLLERR;
+            }
+            responses[fd].events |= events;
+#else
             int fd = evt[i].data.fd;
             uint32_t events = evt[i].events;
             responses[fd] = PollResponse(events);
+#endif
         }
     }
 
@@ -240,7 +285,11 @@ void Poller::Poll(int timeout_ms) {
 
     if (ready_num < 0) {
         if (errno != EINTR) {
+#if defined(__APPLE__)
+            AERROR << "kevent wait failed, " << strerror(errno);
+#else
             AERROR << "epoll wait failed, " << strerror(errno);
+#endif
         }
     }
 }
@@ -273,10 +322,36 @@ void Poller::HandleChanges() {
         auto& item = pair.second;
         ADEBUG << "epoll ctl, op[" << item.operation << "] fd[" << item.fd
                << "] events[" << item.event.events << "]";
+#if defined(__APPLE__)
+        auto apply_filter = [&](int16_t filter, bool enable, uint16_t flags) {
+            struct kevent change{};
+            EV_SET(&change, static_cast<uintptr_t>(item.fd), filter,
+                   enable ? flags : EV_DELETE, 0, 0, nullptr);
+            if (kevent(epoll_fd_, &change, 1, nullptr, 0, nullptr) != 0 &&
+                errno != EBADF && errno != ENOENT) {
+                AERROR << "kevent ctl failed, " << strerror(errno);
+            }
+        };
+        if (item.operation == EPOLL_CTL_DEL) {
+            apply_filter(EVFILT_READ, false, 0);
+            apply_filter(EVFILT_WRITE, false, 0);
+        } else {
+            uint16_t flags = EV_ADD | EV_ENABLE;
+            if (item.event.events & EPOLLET) {
+                flags |= EV_CLEAR;
+            }
+            if (item.event.events & EPOLLONESHOT) {
+                flags |= EV_ONESHOT;
+            }
+            apply_filter(EVFILT_READ, (item.event.events & EPOLLIN) != 0, flags);
+            apply_filter(EVFILT_WRITE, (item.event.events & EPOLLOUT) != 0, flags);
+        }
+#else
         if (epoll_ctl(epoll_fd_, item.operation, item.fd, &item.event) != 0 &&
             errno != EBADF) {
             AERROR << "epoll ctl failed, " << strerror(errno);
         }
+#endif
     }
 }
 

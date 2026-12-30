@@ -116,7 +116,7 @@ public:
      *
      * @param writers result RoleAttributes vector
      */
-    virtual void GetWriters(std::vector<proto::RoleAttributes>* writers) {}
+    virtual void GetWriters(std::vector<proto::RoleAttributes>* /*writers*/) {}
 
     /**
      * @brief Get Reader's Channel name

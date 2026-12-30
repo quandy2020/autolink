@@ -43,6 +43,12 @@ endif()
 # FindGlog must be visible before package.xml is resolved.
 list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules")
 
+# Prefer Protobuf CONFIG package when available (Protobuf 22+ / Homebrew) so
+# transitive absl::* targets are linked automatically in standalone builds.
+if(NOT TARGET protobuf::libprotobuf)
+  find_package(Protobuf CONFIG QUIET)
+endif()
+
 autocmake_project(EXTRAS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/AutolinkCompat.cmake")
 autocmake_build(QUIT)
 

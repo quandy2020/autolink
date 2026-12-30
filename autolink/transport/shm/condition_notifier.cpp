@@ -299,7 +299,7 @@ void ConditionNotifier::WaitWord(std::atomic<uint32_t>* addr, uint32_t expected,
     pthread_mutex_lock(&indicator_->wake_mu);
     while (addr->load(std::memory_order_acquire) == expected) {
         struct timespec now;
-        clock_gettime(indicator_->wake_clock, &now);
+        clock_gettime(static_cast<clockid_t>(indicator_->wake_clock), &now);
         if (now.tv_sec > deadline.tv_sec ||
             (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) {
             break;

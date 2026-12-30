@@ -194,7 +194,6 @@ bool Component<M0, NullType, NullType, NullType>::Initialize(
     std::weak_ptr<Component<M0>> self =
         std::dynamic_pointer_cast<Component<M0>>(shared_from_this());
     auto func = [self, role_attr](const std::shared_ptr<M0>& msg) {
-        auto start_time = Time::Now().ToMicrosecond();
         auto ptr = self.lock();
         if (ptr) {
             ptr->Process(msg);
@@ -284,7 +283,6 @@ bool Component<M0, M1, NullType, NullType>::Initialize(
 
         auto func = [self, blocker1,
                      role_attr](const std::shared_ptr<M0>& msg0) {
-            auto start_time = Time::Now().ToMicrosecond();
             auto ptr = self.lock();
             if (ptr) {
                 if (!blocker1->IsPublishedEmpty()) {
@@ -314,7 +312,6 @@ bool Component<M0, M1, NullType, NullType>::Initialize(
         std::dynamic_pointer_cast<Component<M0, M1>>(shared_from_this());
     auto func = [self, role_attr](const std::shared_ptr<M0>& msg0,
                                   const std::shared_ptr<M1>& msg1) {
-        auto start_time = Time::Now().ToMicrosecond();
         auto ptr = self.lock();
         if (ptr) {
             ptr->Process(msg0, msg1);
@@ -398,7 +395,6 @@ bool Component<M0, M1, M2, NullType>::Initialize(
 
         auto func = [self, blocker1, blocker2,
                      role_attr](const std::shared_ptr<M0>& msg0) {
-            auto start_time = Time::Now().ToMicrosecond();
             auto ptr = self.lock();
             if (ptr) {
                 if (!blocker1->IsPublishedEmpty() &&
@@ -434,7 +430,6 @@ bool Component<M0, M1, M2, NullType>::Initialize(
     auto func = [self, role_attr](const std::shared_ptr<M0>& msg0,
                                   const std::shared_ptr<M1>& msg1,
                                   const std::shared_ptr<M2>& msg2) {
-        auto start_time = Time::Now().ToMicrosecond();
         auto ptr = self.lock();
         if (ptr) {
             ptr->Process(msg0, msg1, msg2);
@@ -526,7 +521,6 @@ bool Component<M0, M1, M2, M3>::Initialize(const ComponentConfig& config) {
 
         auto func = [self, blocker1, blocker2, blocker3,
                      role_attr](const std::shared_ptr<M0>& msg0) {
-            auto start_time = Time::Now().ToMicrosecond();
             auto ptr = self.lock();
             if (ptr) {
                 if (!blocker1->IsPublishedEmpty() &&
@@ -567,7 +561,6 @@ bool Component<M0, M1, M2, M3>::Initialize(const ComponentConfig& config) {
                                   const std::shared_ptr<M1>& msg1,
                                   const std::shared_ptr<M2>& msg2,
                                   const std::shared_ptr<M3>& msg3) {
-        auto start_time = Time::Now().ToMicrosecond();
         auto ptr = self.lock();
         if (ptr) {
             ptr->Process(msg0, msg1, msg2, msg3);
