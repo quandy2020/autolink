@@ -273,7 +273,7 @@ public:
         ret_msg = std::shared_ptr<M>(
             google::protobuf::Arena::Create<M>(
                 segment->arenas_[wb.block_index_].get()),
-            [segment, wb](M* ptr) {
+            [segment, wb](M* /*ptr*/) {
                 int32_t lock_num =
                     segment->blocks_[wb.block_index_].lock_num_.load();
                 if (lock_num < ArenaSegmentBlock::kRWLockFree) {
@@ -287,7 +287,8 @@ public:
               typename std::enable_if<
                   !google::protobuf::Arena::is_arena_constructable<M>::value,
                   M>::type* = nullptr>
-    void AcquireArenaMessage(uint64_t channel_id, std::shared_ptr<M>& ret_msg) {
+    void AcquireArenaMessage(uint64_t /*channel_id*/,
+                             std::shared_ptr<M>& /*ret_msg*/) {
         return;
     }
 

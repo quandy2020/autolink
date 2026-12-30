@@ -46,13 +46,13 @@ public:
     const std::string& GetSchedName() const;
     const std::list<std::string>& GetDAGConfList() const;
     const std::list<std::string>& GetPluginDescriptionList() const;
-    const bool GetEnableCpuprofile() const {
+    bool GetEnableCpuprofile() const {
         return enable_cpuprofile_;
     }
     const std::string GetProfileFilename() const {
         return profile_filename_;
     }
-    const bool GetEnableHeapprofile() const {
+    bool GetEnableHeapprofile() const {
         return enable_heapprofile_;
     }
     const std::string GetHeapProfileFilename() const {

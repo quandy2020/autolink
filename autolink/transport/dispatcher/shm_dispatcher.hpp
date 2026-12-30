@@ -141,7 +141,7 @@ void ShmDispatcher::AddArenaListener(
 
 template <typename MessageT>
 void ShmDispatcher::AddArenaListener(
-    const RoleAttributes& self_attr, const RoleAttributes& opposite_attr,
+    const RoleAttributes& self_attr, const RoleAttributes& /*opposite_attr*/,
     const MessageListener<MessageT>& listener) {
     if (is_shutdown_.load()) {
         return;
